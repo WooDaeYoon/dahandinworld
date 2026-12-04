@@ -152,6 +152,7 @@ export interface GachaHistory {
     studentName: string;
     price: number;
     createdAt: string;
+    shopItemId?: string | null; // Set when the prize was a shop item granted to inventory
 }
 
 
@@ -810,6 +811,58 @@ export const firebaseService = {
     cancelCookieLog: async (classCode: string, studentCode: string, logId: string, logData: any) => {
         try {
             const studentRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}`);
+            const isGachaLog = typeof logData.itemId === 'string' && logData.itemId.startsWith('gacha_');
+
+            // Gacha draw: remove the win record and take back the prize item (if it was a shop item)
+            if (isGachaLog) {
+                const basePath = getResolvedPath(classCode);
+                let historyRef: DocumentReference | null = null;
+                let shopItemId: string | null = logData.gachaShopItemId || null;
+
+                if (logData.gachaHistoryId) {
+                    historyRef = doc(db, `${basePath}/gachaHistory`, logData.gachaHistoryId);
+                } else if (logData.createdAt) {
+                    // Legacy logs (before link fields): log and history were written with the same createdAt
+                    const legacyQ = query(
+                        collection(db, `${basePath}/gachaHistory`),
+                        where('studentCode', '==', studentCode),
+                        where('createdAt', '==', logData.createdAt),
+                        limit(1)
+                    );
+                    const legacySnap = await getDocs(legacyQ);
+                    if (!legacySnap.empty) historyRef = legacySnap.docs[0].ref;
+                }
+
+                if (historyRef) {
+                    const historySnap = await getDoc(historyRef);
+                    if (historySnap.exists()) {
+                        const h = historySnap.data();
+                        if (!shopItemId && h.shopItemId) shopItemId = h.shopItemId;
+                        // Legacy: look up the prize in the machine to find its linked shop item
+                        if (!shopItemId && h.machineId && h.prizeId && logData.gachaShopItemId === undefined) {
+                            const machineSnap = await getDoc(doc(db, `${basePath}/gachaMachines`, h.machineId));
+                            const prize = machineSnap.exists()
+                                ? (machineSnap.data().items || []).find((p: GachaPrize) => p.id === h.prizeId)
+                                : null;
+                            if (prize?.prizeType === 'shop_item' && prize.shopItemId) shopItemId = prize.shopItemId;
+                        }
+                        await deleteDoc(historyRef);
+                    }
+                }
+
+                if (shopItemId) {
+                    const invRef = doc(db, `${basePath}/students/${studentCode}/inventory`, shopItemId);
+                    const invSnap = await getDoc(invRef);
+                    if (invSnap.exists()) {
+                        const qty = invSnap.data().quantity || 1;
+                        if (qty <= 1) {
+                            await deleteDoc(invRef);
+                        } else {
+                            await updateDoc(invRef, { quantity: increment(-1) });
+                        }
+                    }
+                }
+            }
 
             // Cancelling a deposit purchase refunds the principal, so the deposit itself must be
             // cancelled too. Otherwise the student gets the principal back AND can still claim it.
@@ -861,7 +914,7 @@ export const firebaseService = {
             await deleteDoc(logRef);
 
             // If it was a purchase, also revert the item from inventory
-            if (logData.type === 'purchase' && logData.itemId) {
+            if (logData.type === 'purchase' && logData.itemId && !isGachaLog) {
                 const inventoryRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}/inventory`, logData.itemId);
                 const invSnap = await getDoc(inventoryRef);
                 if (invSnap.exists()) {
@@ -1578,11 +1631,17 @@ export const firebaseService = {
         if (price > 0) {
             batch.set(studentRef, { usedCookies: increment(price) }, { merge: true });
         }
+        const linkedShopItemId = selectedPrize.prizeType === 'shop_item' && selectedPrize.shopItemId
+            ? selectedPrize.shopItemId
+            : null;
+
         batch.set(logRef, {
             amount: price,
             type: 'purchase',
             itemId: `gacha_${machine.id}`,
             itemName: `[뽑기] ${machine.name} → ${selectedPrize.name}`,
+            gachaHistoryId: historyRef.id,      // Link so cancelling the log also removes the win record
+            gachaShopItemId: linkedShopItemId,  // Link so cancelling the log also takes back the item
             createdAt: nowIso,
             serverCreatedAt: serverTimestamp()
         });
@@ -1591,6 +1650,7 @@ export const firebaseService = {
             machineName: machine.name,
             prizeId: selectedPrize.id,
             prizeName: selectedPrize.name,
+            shopItemId: linkedShopItemId,
             studentCode,
             studentName: studentName || '이름 없음',
             price,
