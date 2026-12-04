@@ -822,15 +822,14 @@ export const firebaseService = {
                 if (logData.gachaHistoryId) {
                     historyRef = doc(db, `${basePath}/gachaHistory`, logData.gachaHistoryId);
                 } else if (logData.createdAt) {
-                    // Legacy logs (before link fields): log and history were written with the same createdAt
+                    // Legacy logs (before link fields): single-field query avoids composite index requirement
                     const legacyQ = query(
                         collection(db, `${basePath}/gachaHistory`),
-                        where('studentCode', '==', studentCode),
-                        where('createdAt', '==', logData.createdAt),
-                        limit(1)
+                        where('studentCode', '==', studentCode)
                     );
                     const legacySnap = await getDocs(legacyQ);
-                    if (!legacySnap.empty) historyRef = legacySnap.docs[0].ref;
+                    const match = legacySnap.docs.find(d => d.data().createdAt === logData.createdAt);
+                    if (match) historyRef = match.ref;
                 }
 
                 if (historyRef) {
@@ -848,6 +847,15 @@ export const firebaseService = {
                         }
                         await deleteDoc(historyRef);
                     }
+                } else if (!shopItemId && logData.gachaShopItemId === undefined && typeof logData.itemName === 'string' && logData.itemName.includes(' → ')) {
+                    // Fallback if history doc was already deleted: look up prize by machineId + prizeName
+                    const machineId = logData.itemId.slice('gacha_'.length);
+                    const prizeName = logData.itemName.split(' → ').slice(1).join(' → ');
+                    const machineSnap = await getDoc(doc(db, `${basePath}/gachaMachines`, machineId));
+                    const prize = machineSnap.exists()
+                        ? (machineSnap.data().items || []).find((p: GachaPrize) => p.name === prizeName)
+                        : null;
+                    if (prize?.prizeType === 'shop_item' && prize.shopItemId) shopItemId = prize.shopItemId;
                 }
 
                 if (shopItemId) {
@@ -857,6 +865,20 @@ export const firebaseService = {
                         const qty = invSnap.data().quantity || 1;
                         if (qty <= 1) {
                             await deleteDoc(invRef);
+                            // Also unequip if the student is currently wearing this item
+                            const stuSnap = await getDoc(studentRef);
+                            if (stuSnap.exists()) {
+                                const equipped = stuSnap.data().equippedItems || {};
+                                const unequipUpdates: Record<string, any> = {};
+                                for (const [slotKey, eqItem] of Object.entries(equipped)) {
+                                    if ((eqItem as any)?.id === shopItemId) {
+                                        unequipUpdates[`equippedItems.${slotKey}`] = deleteField();
+                                    }
+                                }
+                                if (Object.keys(unequipUpdates).length > 0) {
+                                    await updateDoc(studentRef, unequipUpdates);
+                                }
+                            }
                         } else {
                             await updateDoc(invRef, { quantity: increment(-1) });
                         }
@@ -921,6 +943,20 @@ export const firebaseService = {
                     const currentQty = invSnap.data().quantity || 1;
                     if (currentQty <= 1) {
                         await deleteDoc(inventoryRef);
+                        // Also unequip if the student is currently wearing this item
+                        const stuSnap = await getDoc(studentRef);
+                        if (stuSnap.exists()) {
+                            const equipped = stuSnap.data().equippedItems || {};
+                            const unequipUpdates: Record<string, any> = {};
+                            for (const [slotKey, eqItem] of Object.entries(equipped)) {
+                                if ((eqItem as any)?.id === logData.itemId) {
+                                    unequipUpdates[`equippedItems.${slotKey}`] = deleteField();
+                                }
+                            }
+                            if (Object.keys(unequipUpdates).length > 0) {
+                                await updateDoc(studentRef, unequipUpdates);
+                            }
+                        }
                     } else {
                         await updateDoc(inventoryRef, { quantity: increment(-1) });
                     }
