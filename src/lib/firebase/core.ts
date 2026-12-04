@@ -1,5 +1,5 @@
 import { db, storage } from './config';
-import { collection, addDoc, getDocs, updateDoc, doc, deleteDoc, getDoc, setDoc, increment, deleteField, onSnapshot, query, orderBy, limit, serverTimestamp, where, runTransaction } from 'firebase/firestore';
+import { collection, addDoc, getDocs, updateDoc, doc, deleteDoc, getDoc, setDoc, increment, deleteField, onSnapshot, query, orderBy, limit, serverTimestamp, where, runTransaction, writeBatch, getDocFromServer, DocumentReference } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 
 export interface ShopItem {
@@ -87,9 +87,26 @@ export interface BankDeposit {
     term: 7 | 14 | 28;
     principal: number;
     interestRate: number;
-    startDate: string; // ISO String
-    endDate: string; // ISO String
-    status: 'active' | 'completed';
+    startDate: string; // ISO String (server time since v2.2)
+    endDate: string; // ISO String (server time since v2.2)
+    status: 'active' | 'completed' | 'cancelled';
+    claimedAt?: string; // ISO String (server time)
+    cancelledAt?: string; // ISO String (server time)
+}
+
+export interface CustomSquareMap {
+    id: string;
+    name: string;
+    imageUrl: string;
+    createdAt: string;
+}
+
+export interface SquareConfig {
+    background?: string;
+    customBackgrounds?: CustomSquareMap[];
+    bgSize?: 'cover' | 'contain';
+    isRestricted?: boolean;
+    allowedTimeSlots?: { start: string; end: string }[];
 }
 
 export interface SquareNotice {
@@ -103,6 +120,38 @@ export interface FeatureFlags {
     isThermometerEnabled: boolean;
     isBankEnabled: boolean;
     isSquareEnabled: boolean;
+    isGachaEnabled?: boolean;
+}
+
+export interface GachaPrize {
+    id: string;
+    name: string;
+    probability: number;
+    description?: string;
+    prizeType?: 'custom' | 'shop_item';
+    shopItemId?: string;
+    imageUrl?: string;
+}
+
+export interface GachaMachine {
+    id?: string;
+    name: string;
+    price: number;
+    isActive: boolean;
+    items: GachaPrize[];
+    createdAt: string;
+}
+
+export interface GachaHistory {
+    id?: string;
+    machineId: string;
+    machineName: string;
+    prizeId: string;
+    prizeName: string;
+    studentCode: string;
+    studentName: string;
+    price: number;
+    createdAt: string;
 }
 
 
@@ -132,6 +181,20 @@ const getResolvedPath = (classCode: string) => {
     if (classCode === 'GLOBAL') return 'admin/global';
     return classCode.includes('/') ? classCode : `classes/${classCode}`;
 }
+
+// Returns the current time according to the Firestore server, NOT the device clock.
+// Students can change their device date to make deposits mature instantly, so any
+// time-sensitive check (deposit maturity) must use this instead of `new Date()`.
+// It writes a serverTimestamp() to the given doc and reads it back from the server.
+const getServerNow = async (ref: DocumentReference): Promise<Date> => {
+    await setDoc(ref, { serverClock: serverTimestamp() }, { merge: true });
+    const snap = await getDocFromServer(ref);
+    const ts = snap.data()?.serverClock;
+    if (!ts || typeof ts.toDate !== 'function') {
+        throw new Error("서버 시간을 확인할 수 없습니다. 네트워크 연결을 확인해주세요.");
+    }
+    return ts.toDate();
+};
 
 export const firebaseService = {
     // --- SHOP SYSTEM ---
@@ -645,7 +708,8 @@ export const firebaseService = {
                 type,
                 itemId: itemId || null,
                 itemName: itemName || null,
-                createdAt: new Date().toISOString()
+                createdAt: new Date().toISOString(),
+                serverCreatedAt: serverTimestamp() // Real time (device clock can be faked)
             });
         } catch (error) {
             console.error('Transaction error:', error);
@@ -687,7 +751,8 @@ export const firebaseService = {
                 type: 'reward',
                 itemId: null,
                 itemName: reason || '선생님 보너스',
-                createdAt: new Date().toISOString()
+                createdAt: new Date().toISOString(),
+                serverCreatedAt: serverTimestamp() // Real time (device clock can be faked)
             });
         } catch (error) {
             console.error('Provide cookies error:', error);
@@ -707,9 +772,79 @@ export const firebaseService = {
         }
     },
 
+    getClassCookieLogs: async (classCode: string) => {
+        try {
+            if (!classCode) return [];
+            const studentsRef = collection(db, `${getResolvedPath(classCode)}/students`);
+            const studentsSnap = await getDocs(studentsRef);
+            const allLogs: any[] = [];
+
+            await Promise.all(studentsSnap.docs.map(async (studentDoc) => {
+                const studentData = studentDoc.data();
+                const studentId = studentDoc.id;
+                const studentName = studentData.name || '이름 없음';
+                const logsRef = collection(db, `${getResolvedPath(classCode)}/students/${studentId}/cookielog`);
+                const logsQuery = query(logsRef, orderBy('createdAt', 'desc'), limit(100));
+                const logsSnap = await getDocs(logsQuery);
+                logsSnap.forEach((logDoc) => {
+                    allLogs.push({
+                        id: logDoc.id,
+                        studentId,
+                        studentName,
+                        ...logDoc.data()
+                    });
+                });
+            }));
+
+            return allLogs.sort((a, b) => {
+                const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+                const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+                return timeB - timeA;
+            });
+        } catch (error) {
+            console.error("Error getting class cookie logs:", error);
+            return [];
+        }
+    },
+
     cancelCookieLog: async (classCode: string, studentCode: string, logId: string, logData: any) => {
         try {
             const studentRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}`);
+
+            // Cancelling a deposit purchase refunds the principal, so the deposit itself must be
+            // cancelled too. Otherwise the student gets the principal back AND can still claim it.
+            if (logData.type === 'deposit') {
+                const depositsPath = `${getResolvedPath(classCode)}/students/${studentCode}/bankDeposits`;
+                let depositRef: DocumentReference | null = null;
+
+                if (logData.depositId) {
+                    depositRef = doc(db, depositsPath, logData.depositId);
+                } else {
+                    // Legacy logs (before v2.2) have no depositId: match by principal + creation time
+                    const snap = await getDocs(collection(db, depositsPath));
+                    const logTime = new Date(logData.createdAt).getTime();
+                    const match = snap.docs
+                        .filter(d => Number(d.data().principal) === Number(logData.amount))
+                        .map(d => ({ d, diff: Math.abs(new Date(d.data().startDate).getTime() - logTime) }))
+                        .filter(x => x.diff < 5 * 60 * 1000)
+                        .sort((a, b) => a.diff - b.diff)[0];
+                    if (match) depositRef = match.d.ref;
+                }
+
+                if (depositRef) {
+                    const depSnap = await getDoc(depositRef);
+                    if (depSnap.exists()) {
+                        const status = depSnap.data().status;
+                        if (status === 'completed') {
+                            throw new Error("이미 만기 수령한 예금입니다. 먼저 '예금 만기 수령' 내역을 취소한 뒤 다시 시도해주세요.");
+                        }
+                        if (status === 'active') {
+                            await updateDoc(depositRef, { status: 'cancelled', cancelledAt: new Date().toISOString() });
+                        }
+                    }
+                }
+            }
+
             let amountToRevert = 0;
             
             if (logData.type === 'purchase' || logData.type === 'donation' || logData.type === 'deposit') {
@@ -871,8 +1006,8 @@ export const firebaseService = {
 
     // --- SQUARE SYSTEM (Real-time & Config) ---
 
-    // Square Config (Background, etc)
-    updateSquareConfig: async (classCode: string, config: { background?: string }) => {
+    // Square Config (Background, Custom Maps, Display & Access Settings)
+    updateSquareConfig: async (classCode: string, config: Partial<SquareConfig>) => {
         try {
             const configRef = doc(db, `${getResolvedPath(classCode)}/settings/square`);
             await setDoc(configRef, { ...config, updatedAt: new Date().toISOString() }, { merge: true });
@@ -1207,26 +1342,33 @@ export const firebaseService = {
 
     buyDeposit: async (classCode: string, studentCode: string, term: 7 | 14 | 28, principal: number, rate: number) => {
         try {
-            const studentRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}`);
-            
-            // Deduct cookies (increment usedCookies)
-            await setDoc(studentRef, { usedCookies: increment(principal) }, { merge: true });
+            if (![7, 14, 28].includes(term)) throw new Error("잘못된 예금 기간입니다.");
+            if (!Number.isFinite(principal) || principal <= 0) throw new Error("잘못된 예금 금액입니다.");
 
-            const logRef = collection(db, `${getResolvedPath(classCode)}/students/${studentCode}/cookielog`);
-            await addDoc(logRef, {
+            const studentPath = `${getResolvedPath(classCode)}/students/${studentCode}`;
+            const studentRef = doc(db, studentPath);
+
+            // Use server time so a faked device clock cannot shorten the maturity date
+            const startDate = await getServerNow(studentRef);
+            const endDate = new Date(startDate);
+            endDate.setDate(startDate.getDate() + term);
+
+            const depositRef = doc(collection(db, `${studentPath}/bankDeposits`));
+            const logRef = doc(collection(db, `${studentPath}/cookielog`));
+
+            // All-or-nothing: deduction, log and deposit are written together
+            const batch = writeBatch(db);
+            batch.set(studentRef, { usedCookies: increment(principal) }, { merge: true });
+            batch.set(logRef, {
                 amount: principal, // Log as positive principal amount used
                 type: 'deposit',
                 itemId: 'bank_deposit',
                 itemName: `다했니월드 은행 ${term}일 예금 가입`,
-                createdAt: new Date().toISOString()
+                depositId: depositRef.id,
+                createdAt: startDate.toISOString(),
+                serverCreatedAt: serverTimestamp()
             });
-
-            const startDate = new Date();
-            const endDate = new Date(startDate);
-            endDate.setDate(startDate.getDate() + term);
-
-            const depositRef = collection(db, `${getResolvedPath(classCode)}/students/${studentCode}/bankDeposits`);
-            await addDoc(depositRef, {
+            batch.set(depositRef, {
                 studentCode,
                 term,
                 principal,
@@ -1235,6 +1377,7 @@ export const firebaseService = {
                 endDate: endDate.toISOString(),
                 status: 'active'
             });
+            await batch.commit();
 
         } catch (error) {
             console.error("Error buying deposit:", error);
@@ -1254,41 +1397,54 @@ export const firebaseService = {
         }
     },
 
-    claimDeposit: async (classCode: string, studentCode: string, depositId: string, principal: number, interestRate: number) => {
+    claimDeposit: async (classCode: string, studentCode: string, depositId: string): Promise<{ principal: number; interest: number; total: number }> => {
         try {
-            const depositRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}/bankDeposits/${depositId}`);
-            const studentRef = doc(db, `${getResolvedPath(classCode)}/students/${studentCode}`);
-            const logRef = doc(collection(db, `${getResolvedPath(classCode)}/students/${studentCode}/cookielog`));
+            const studentPath = `${getResolvedPath(classCode)}/students/${studentCode}`;
+            const depositRef = doc(db, `${studentPath}/bankDeposits/${depositId}`);
+            const studentRef = doc(db, studentPath);
+            const logRef = doc(collection(db, `${studentPath}/cookielog`));
 
-            await runTransaction(db, async (transaction) => {
+            // Server time, not device time (prevents the "change device date" trick)
+            const now = await getServerNow(studentRef);
+
+            return await runTransaction(db, async (transaction) => {
                 const depositDoc = await transaction.get(depositRef);
                 if (!depositDoc.exists()) {
                     throw new Error("예금 내역이 존재하지 않습니다.");
                 }
-                
+
                 const depositData = depositDoc.data();
                 if (depositData.status === 'completed') {
                     throw new Error("이미 수령한 예금입니다.");
                 }
+                if (depositData.status !== 'active') {
+                    throw new Error("취소되었거나 수령할 수 없는 예금입니다.");
+                }
 
-                const now = new Date();
                 const endDate = new Date(depositData.endDate);
-                if (now < endDate) {
+                if (isNaN(endDate.getTime()) || now < endDate) {
                     throw new Error("아직 예금 만기일이 지나지 않았습니다.");
                 }
 
+                // Always use the stored values, never values passed from the screen
+                const principal = Number(depositData.principal) || 0;
+                const interestRate = Number(depositData.interestRate) || 0;
                 const interest = Math.floor(principal * (interestRate / 100));
                 const totalReward = principal + interest;
 
-                transaction.update(depositRef, { status: 'completed' });
+                transaction.update(depositRef, { status: 'completed', claimedAt: now.toISOString() });
                 transaction.set(studentRef, { usedCookies: increment(-totalReward) }, { merge: true });
                 transaction.set(logRef, {
                     amount: totalReward,
                     type: 'deposit_claim',
                     itemId: 'bank_deposit_claim',
                     itemName: `은행 예금 만기 수령 (원금 ${principal} + 이자 ${interest})`,
-                    createdAt: new Date().toISOString()
+                    depositId,
+                    createdAt: now.toISOString(),
+                    serverCreatedAt: serverTimestamp()
                 });
+
+                return { principal, interest, total: totalReward };
             });
 
         } catch (error) {
@@ -1301,7 +1457,8 @@ export const firebaseService = {
         const defaultFlags: FeatureFlags = {
             isThermometerEnabled: true,
             isBankEnabled: true,
-            isSquareEnabled: true
+            isSquareEnabled: true,
+            isGachaEnabled: false
         };
         try {
             const classRef = doc(db, getResolvedPath(classCode));
@@ -1324,5 +1481,141 @@ export const firebaseService = {
             console.error("Error updating feature flags:", error);
             throw error;
         }
+    },
+
+    // ==========================================
+    // Gacha (Probability Draw) Functions
+    // ==========================================
+
+    getGachaMachines: async (classCode: string): Promise<GachaMachine[]> => {
+        try {
+            if (!classCode) return [];
+            const refCol = collection(db, `${getResolvedPath(classCode)}/gachaMachines`);
+            const q = query(refCol, orderBy('createdAt', 'desc'));
+            const snap = await getDocs(q);
+            return snap.docs.map(d => ({ id: d.id, ...d.data() } as GachaMachine));
+        } catch (error) {
+            console.error("Error fetching gacha machines:", error);
+            return [];
+        }
+    },
+
+    saveGachaMachine: async (classCode: string, machine: GachaMachine): Promise<string> => {
+        try {
+            if (!classCode) throw new Error("Class code is required");
+            const basePath = `${getResolvedPath(classCode)}/gachaMachines`;
+            const payload = {
+                name: machine.name,
+                price: Number(machine.price) || 0,
+                isActive: machine.isActive !== false,
+                items: machine.items || [],
+                createdAt: machine.createdAt || new Date().toISOString()
+            };
+            if (machine.id) {
+                await setDoc(doc(db, basePath, machine.id), payload, { merge: true });
+                return machine.id;
+            } else {
+                const docRef = await addDoc(collection(db, basePath), payload);
+                return docRef.id;
+            }
+        } catch (error) {
+            console.error("Error saving gacha machine:", error);
+            throw error;
+        }
+    },
+
+    deleteGachaMachine: async (classCode: string, machineId: string) => {
+        try {
+            await deleteDoc(doc(db, `${getResolvedPath(classCode)}/gachaMachines`, machineId));
+        } catch (error) {
+            console.error("Error deleting gacha machine:", error);
+            throw error;
+        }
+    },
+
+    getGachaHistory: async (classCode: string, machineId?: string): Promise<GachaHistory[]> => {
+        try {
+            if (!classCode) return [];
+            const refCol = collection(db, `${getResolvedPath(classCode)}/gachaHistory`);
+            const q = query(refCol, orderBy('createdAt', 'desc'), limit(300));
+            const snap = await getDocs(q);
+            const list = snap.docs.map(d => ({ id: d.id, ...d.data() } as GachaHistory));
+            return machineId ? list.filter(h => h.machineId === machineId) : list;
+        } catch (error) {
+            console.error("Error fetching gacha history:", error);
+            return [];
+        }
+    },
+
+    drawGacha: async (classCode: string, studentCode: string, studentName: string, machine: GachaMachine): Promise<GachaPrize> => {
+        if (!classCode || !studentCode || !machine.id) {
+            throw new Error("뽑기 정보가 올바르지 않습니다.");
+        }
+        const validItems = (machine.items || []).filter(item => Number(item.probability) > 0);
+        if (validItems.length === 0) {
+            throw new Error("뽑기 상품이 설정되지 않았습니다.");
+        }
+
+        const totalWeight = validItems.reduce((sum, item) => sum + Number(item.probability), 0);
+        let random = Math.random() * totalWeight;
+        let selectedPrize = validItems[validItems.length - 1];
+        for (const item of validItems) {
+            random -= Number(item.probability);
+            if (random <= 0) {
+                selectedPrize = item;
+                break;
+            }
+        }
+
+        const price = Math.max(0, Number(machine.price) || 0);
+        const basePath = getResolvedPath(classCode);
+        const studentRef = doc(db, `${basePath}/students/${studentCode}`);
+        const logRef = doc(collection(db, `${basePath}/students/${studentCode}/cookielog`));
+        const historyRef = doc(collection(db, `${basePath}/gachaHistory`));
+        const nowIso = new Date().toISOString();
+
+        const batch = writeBatch(db);
+        if (price > 0) {
+            batch.set(studentRef, { usedCookies: increment(price) }, { merge: true });
+        }
+        batch.set(logRef, {
+            amount: price,
+            type: 'purchase',
+            itemId: `gacha_${machine.id}`,
+            itemName: `[뽑기] ${machine.name} → ${selectedPrize.name}`,
+            createdAt: nowIso,
+            serverCreatedAt: serverTimestamp()
+        });
+        batch.set(historyRef, {
+            machineId: machine.id,
+            machineName: machine.name,
+            prizeId: selectedPrize.id,
+            prizeName: selectedPrize.name,
+            studentCode,
+            studentName: studentName || '이름 없음',
+            price,
+            createdAt: nowIso
+        });
+        await batch.commit();
+
+        // If the won prize is linked to a shop item, also grant it to the student's inventory
+        if (selectedPrize.prizeType === 'shop_item' && selectedPrize.shopItemId) {
+            try {
+                let itemDoc = await getDoc(doc(db, `${basePath}/shopItems`, selectedPrize.shopItemId));
+                let isGlobal = false;
+                if (!itemDoc.exists()) {
+                    itemDoc = await getDoc(doc(db, 'admin/global/shopItems', selectedPrize.shopItemId));
+                    isGlobal = true;
+                }
+                if (itemDoc.exists()) {
+                    const shopItem = { id: itemDoc.id, ...itemDoc.data(), isGlobal } as ShopItem;
+                    await firebaseService.grantItemToStudent(classCode, studentCode, shopItem);
+                }
+            } catch (grantError) {
+                console.error("Failed to grant gacha shop item to inventory:", grantError);
+            }
+        }
+
+        return selectedPrize;
     }
 };

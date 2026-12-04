@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { firebaseService, BankSettings, BankDeposit } from '@/lib/firebase/core';
 import { dahandinClient } from '@/lib/dahandin/client';
 
@@ -23,6 +23,8 @@ export default function Bank() {
     const [amounts, setAmounts] = useState<{ [key: number]: number }>({ 7: 10, 14: 10, 28: 10 });
     const [loading, setLoading] = useState(false);
     const [isProcessing, setIsProcessing] = useState(false);
+    // Synchronous lock: React state updates are async, so fast double-clicks can slip past `isProcessing`
+    const processingRef = useRef(false);
     const [clerkMessage, setClerkMessage] = useState("어서오세요! 다했니월드 은행입니다.\n무엇을 도와드릴까요?");
 
     useEffect(() => {
@@ -96,7 +98,7 @@ export default function Bank() {
     };
 
     const handleBuyDeposit = async (term: 7 | 14 | 28) => {
-        if (isProcessing) return;
+        if (isProcessing || processingRef.current) return;
         const amount = amounts[term];
         if (currentCookies < amount) {
             alert(`쿠키가 부족합니다. (보유: ${currentCookies}개)`);
@@ -108,6 +110,8 @@ export default function Bank() {
         const totalReward = amount + interest;
         
         if (!confirm(`정말 ${amount}쿠키를 ${term}일 예금에 가입하시겠습니까?\n만기 시 ${rate}%의 이자가 붙어 ${totalReward}개의 쿠키를 돌려받습니다.`)) return;
+        if (processingRef.current) return;
+        processingRef.current = true;
 
         setIsProcessing(true);
         try {
@@ -121,16 +125,18 @@ export default function Bank() {
             setAmounts(prev => ({ ...prev, [term]: 10 })); // Reset amount
             setActiveTab('my'); // Go to my deposits
 
-        } catch (error) {
+        } catch (error: any) {
             console.error(error);
-            alert("예금 가입 중 오류가 발생했습니다.");
+            alert(error?.message || "예금 가입 중 오류가 발생했습니다.");
         } finally {
+            processingRef.current = false;
             setIsProcessing(false);
         }
     };
 
     const handleClaimDeposit = async (deposit: BankDeposit) => {
-        if (isProcessing) return;
+        if (isProcessing || processingRef.current) return;
+        if (deposit.status !== 'active') return;
         const isMatured = new Date(deposit.endDate) <= new Date();
         if (!isMatured) {
             alert("아직 만기일이 되지 않았습니다.");
@@ -138,13 +144,13 @@ export default function Bank() {
         }
 
         if (!confirm("예금이 만기되었습니다! 원금과 이자를 수령하시겠습니까?")) return;
+        if (processingRef.current) return;
+        processingRef.current = true;
 
         setIsProcessing(true);
         try {
-            await firebaseService.claimDeposit(classCode, studentCode, deposit.id!, deposit.principal, deposit.interestRate);
-            
-            const interest = Math.floor(deposit.principal * (deposit.interestRate / 100));
-            const total = deposit.principal + interest;
+            // Amounts are read from the DB inside the transaction, not from the screen
+            const { total } = await firebaseService.claimDeposit(classCode, studentCode, deposit.id!);
             
             setClerkMessage(`축하합니다! 원금과 이자 합쳐서 총 ${total}쿠키를 돌려드렸어요.`);
             
@@ -156,7 +162,9 @@ export default function Bank() {
         } catch (error: any) {
             console.error(error);
             alert(error.message || "수령 중 오류가 발생했습니다.");
+            fetchDeposits(classCode, studentCode);
         } finally {
+            processingRef.current = false;
             setIsProcessing(false);
         }
     };
@@ -316,11 +324,12 @@ export default function Bank() {
                                         deposits.map((deposit) => {
                                             const isMatured = new Date(deposit.endDate) <= new Date();
                                             const isCompleted = deposit.status === 'completed';
+                                            const isCancelled = deposit.status === 'cancelled';
                                             const interest = Math.floor(deposit.principal * (deposit.interestRate / 100));
                                             
                                             return (
                                                 <div key={deposit.id} className={`rounded-2xl p-5 border-2 flex flex-col sm:flex-row items-center gap-4 transition-all ${
-                                                    isCompleted ? 'bg-gray-100 border-gray-200 opacity-70' :
+                                                    (isCompleted || isCancelled) ? 'bg-gray-100 border-gray-200 opacity-70' :
                                                     isMatured ? 'bg-yellow-50 border-yellow-300 shadow-md' : 'bg-white border-[#e6d5c3]'
                                                 }`}>
                                                     <div className="flex-1 w-full">
@@ -329,7 +338,9 @@ export default function Bank() {
                                                                 <span className="bg-indigo-100 text-indigo-700 font-bold px-2 py-0.5 rounded text-xs">{deposit.term}일 만기</span>
                                                                 <span className="font-black text-[#5c3a21] text-lg">원금 {deposit.principal}🍪</span>
                                                             </div>
-                                                            {isCompleted ? (
+                                                            {isCancelled ? (
+                                                                <span className="text-gray-500 font-bold text-sm bg-gray-200 px-2 py-1 rounded">취소됨</span>
+                                                            ) : isCompleted ? (
                                                                 <span className="text-gray-500 font-bold text-sm bg-gray-200 px-2 py-1 rounded">수령 완료</span>
                                                             ) : isMatured ? (
                                                                 <span className="text-red-600 font-black text-sm bg-red-100 px-2 py-1 rounded animate-pulse">만기 달성!</span>
@@ -339,14 +350,14 @@ export default function Bank() {
                                                         </div>
                                                         <div className="text-sm text-gray-600 grid grid-cols-2 gap-y-1 bg-white/50 p-3 rounded-lg">
                                                             <div>가입일: {formatDate(deposit.startDate)}</div>
-                                                            <div className={isMatured && !isCompleted ? 'text-red-600 font-bold' : ''}>만기일: {formatDate(deposit.endDate)}</div>
+                                                            <div className={isMatured && !isCompleted && !isCancelled ? 'text-red-600 font-bold' : ''}>만기일: {formatDate(deposit.endDate)}</div>
                                                             <div>적용 이율: {deposit.interestRate}%</div>
                                                             <div className="font-bold text-green-600">예상 이자: +{interest}🍪</div>
                                                         </div>
                                                     </div>
                                                     
                                                     <div className="w-full sm:w-auto">
-                                                        {!isCompleted && (
+                                                        {!isCompleted && !isCancelled && (
                                                             <button
                                                                 onClick={() => handleClaimDeposit(deposit)}
                                                                 disabled={!isMatured || isProcessing}

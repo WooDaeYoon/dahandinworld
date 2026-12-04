@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { firebaseService, ShopItem, SquareParticipant, Thermometer, TeacherMessage, ItemSuggestion, BankSettings } from '@/lib/firebase/core';
+import React, { useState, useEffect, useRef } from 'react';
+import { firebaseService, ShopItem, SquareParticipant, Thermometer, TeacherMessage, ItemSuggestion, BankSettings, CustomSquareMap, SquareConfig, FeatureFlags, GachaMachine, GachaPrize, GachaHistory } from '@/lib/firebase/core';
 import { dahandinClient } from '@/lib/dahandin/client';
 import AvatarDisplay from './AvatarDisplay';
 import { getProxyImageUrl } from '@/lib/utils';
@@ -89,10 +89,24 @@ export default function AdminShop() {
     );
     const [seatingSwapIndex, setSeatingSwapIndex] = useState<number | null>(null);
     const [isProvidingCookie, setIsProvidingCookie] = useState(false);
+    const providingCookieRef = useRef(false);
+    const [cancelingLogId, setCancelingLogId] = useState<string | null>(null);
+    const cancelingLogRef = useRef(false);
+
+    // Class-wide Cookie Logs Report State
+    const [showClassCookieLogs, setShowClassCookieLogs] = useState(false);
+    const [classCookieLogs, setClassCookieLogs] = useState<any[]>([]);
+    const [loadingClassCookieLogs, setLoadingClassCookieLogs] = useState(false);
+    const [classLogFilterStudent, setClassLogFilterStudent] = useState<string>('all');
+    const [classLogFilterType, setClassLogFilterType] = useState<string>('all');
+    const [classLogDisplayCount, setClassLogDisplayCount] = useState<number>(30);
 
     // Square Management State
     const [squareParticipants, setSquareParticipants] = useState<SquareParticipant[]>([]);
-    const [squareConfig, setSquareConfig] = useState<{ background?: string; isRestricted?: boolean; allowedTimeSlots?: { start: string, end: string }[] }>({ background: 'bg.png' });
+    const [squareConfig, setSquareConfig] = useState<SquareConfig>({ background: 'bg.png', bgSize: 'cover', customBackgrounds: [] });
+    const [customMapName, setCustomMapName] = useState('');
+    const [customMapFile, setCustomMapFile] = useState<File | null>(null);
+    const [isUploadingMap, setIsUploadingMap] = useState(false);
     const [squareNotices, setSquareNotices] = useState<any[]>([]);
     const [newNoticeMessage, setNewNoticeMessage] = useState('');
 
@@ -123,11 +137,23 @@ export default function AdminShop() {
     const [bankSettings, setBankSettings] = useState<BankSettings>({ rate7d: 5, rate14d: 10, rate28d: 20 });
     const [savingBankSettings, setSavingBankSettings] = useState(false);
     
-    const [featureFlags, setFeatureFlags] = useState<{ isThermometerEnabled: boolean, isBankEnabled: boolean, isSquareEnabled: boolean }>({
+    const [featureFlags, setFeatureFlags] = useState<FeatureFlags>({
         isThermometerEnabled: true,
         isBankEnabled: true,
-        isSquareEnabled: true
+        isSquareEnabled: true,
+        isGachaEnabled: false
     });
+
+    // Gacha Management State
+    const [isGachaModalOpen, setIsGachaModalOpen] = useState(false);
+    const [gachaModalTab, setGachaModalTab] = useState<'settings' | 'history'>('settings');
+    const [gachaMachines, setGachaMachines] = useState<GachaMachine[]>([]);
+    const [selectedGachaId, setSelectedGachaId] = useState<string>('');
+    const [gachaDraft, setGachaDraft] = useState<GachaMachine | null>(null);
+    const [gachaHistory, setGachaHistory] = useState<GachaHistory[]>([]);
+    const [loadingGacha, setLoadingGacha] = useState(false);
+    const [savingGacha, setSavingGacha] = useState(false);
+    const [gachaHistoryFilter, setGachaHistoryFilter] = useState<'selected' | 'all'>('selected');
 
     const categories = [
         { id: 'all', label: '전체' },
@@ -234,6 +260,29 @@ export default function AdminShop() {
         }
     };
 
+    const handleBulkGrantCoupons = async () => {
+        if (!classCode || !selectedCouponId || useSelectedStudents.length === 0) return;
+        const couponItem = items.find(i => i.id === selectedCouponId);
+        if (!couponItem) return;
+        if (!confirm(`선택한 ${useSelectedStudents.length}명 학생에게 '${couponItem.name}' 쿠폰 1개씩을 일괄 지급하시겠습니까?`)) return;
+
+        setLoadingCoupons(true);
+        try {
+            const promises = useSelectedStudents.map(studentId =>
+                firebaseService.grantItemToStudent(classCode, studentId, couponItem)
+            );
+            await Promise.all(promises);
+            alert("일괄 지급 처리되었습니다.");
+            setUseSelectedStudents([]);
+            fetchCoupons(classCode);
+        } catch (error) {
+            console.error(error);
+            alert("일괄 지급 중 오류가 발생했습니다.");
+        } finally {
+            setLoadingCoupons(false);
+        }
+    };
+
     const handleIssueCoupons = async () => {
         if (!classCode || !issueSelectedCoupon || issueSelectedStudents.length === 0) {
             alert("지급할 쿠폰과 대상을 모두 선택해주세요.");
@@ -248,7 +297,7 @@ export default function AdminShop() {
         setLoadingCoupons(true);
         try {
             const promises = issueSelectedStudents.map(studentId => 
-                firebaseService.purchaseItem(classCode, studentId, couponItem)
+                firebaseService.grantItemToStudent(classCode, studentId, couponItem)
             );
             await Promise.all(promises);
             alert("쿠폰 일괄 지급이 완료되었습니다.");
@@ -579,10 +628,12 @@ export default function AdminShop() {
 
     const handleProvideCookie = async () => {
         if (!classCode || !selectedStudent) return;
+        if (isProvidingCookie || providingCookieRef.current) return;
         if (rewardAmount === 0) {
             alert("지급하거나 차감할 쿠키 수량을 입력하세요.");
             return;
         }
+        providingCookieRef.current = true;
         setIsProvidingCookie(true);
         try {
             await firebaseService.provideCookies(classCode, selectedStudent.id, rewardAmount, rewardReason);
@@ -594,14 +645,18 @@ export default function AdminShop() {
         } catch (error) {
             alert("쿠키 지급 중 오류가 발생했습니다.");
         } finally {
+            providingCookieRef.current = false;
             setIsProvidingCookie(false);
         }
     };
 
     const handleCancelCookieLog = async (logId: string, logData: any) => {
         if (!classCode || !selectedStudent) return;
+        if (cancelingLogRef.current) return;
         if (!confirm("이 쿠키 내역을 취소(환불/회수)하시겠습니까?")) return;
         
+        cancelingLogRef.current = true;
+        setCancelingLogId(logId);
         try {
             await firebaseService.cancelCookieLog(classCode, selectedStudent.id, logId, logData);
             alert("취소 처리되었습니다.");
@@ -609,9 +664,46 @@ export default function AdminShop() {
             setStudentCookieLogs(logs);
             // Refresh student data so the realCookies update
             fetchStudents(classCode);
-        } catch (error) {
+        } catch (error: any) {
             console.error(error);
-            alert("내역 취소 중 오류가 발생했습니다.");
+            alert(error?.message || "내역 취소 중 오류가 발생했습니다.");
+        } finally {
+            cancelingLogRef.current = false;
+            setCancelingLogId(null);
+        }
+    };
+
+    const fetchClassCookieLogs = async (code: string) => {
+        setLoadingClassCookieLogs(true);
+        setClassLogDisplayCount(30);
+        try {
+            const logs = await firebaseService.getClassCookieLogs(code);
+            setClassCookieLogs(logs);
+        } catch (error) {
+            console.error("Failed to fetch class cookie logs:", error);
+        } finally {
+            setLoadingClassCookieLogs(false);
+        }
+    };
+
+    const handleDeleteClassCookieLog = async (log: any) => {
+        if (!classCode || !log?.studentId || !log?.id) return;
+        if (cancelingLogRef.current) return;
+        if (!confirm(`${log.studentName || '학생'}의 '${log.itemName || '쿠키 내역'}' (${log.amount}쿠키) 기록을 삭제(취소)하시겠습니까?`)) return;
+
+        cancelingLogRef.current = true;
+        setCancelingLogId(log.id);
+        try {
+            await firebaseService.cancelCookieLog(classCode, log.studentId, log.id, log);
+            setClassCookieLogs(prev => prev.filter(item => !(item.id === log.id && item.studentId === log.studentId)));
+            fetchStudents(classCode);
+            alert("기록이 삭제(취소)되었습니다.");
+        } catch (error: any) {
+            console.error(error);
+            alert(error?.message || "기록 삭제 중 오류가 발생했습니다.");
+        } finally {
+            cancelingLogRef.current = false;
+            setCancelingLogId(null);
         }
     };
 
@@ -651,6 +743,142 @@ export default function AdminShop() {
             setPickedStudents(shuffled.slice(0, lotteryCount));
             setIsPicking(false);
         }, 1500);
+    };
+
+    const fetchGachaData = async (code: string) => {
+        setLoadingGacha(true);
+        try {
+            const [machines, history] = await Promise.all([
+                firebaseService.getGachaMachines(code),
+                firebaseService.getGachaHistory(code)
+            ]);
+            setGachaMachines(machines);
+            setGachaHistory(history);
+            if (machines.length > 0) {
+                const target = machines.find(m => m.id === selectedGachaId) || machines[0];
+                setSelectedGachaId(target.id!);
+                setGachaDraft(JSON.parse(JSON.stringify(target)));
+            } else {
+                setSelectedGachaId('');
+                setGachaDraft(null);
+            }
+        } catch (error) {
+            console.error("Failed to fetch gacha data:", error);
+        } finally {
+            setLoadingGacha(false);
+        }
+    };
+
+    const openGachaModal = () => {
+        setIsGachaModalOpen(true);
+        if (classCode) fetchGachaData(classCode);
+    };
+
+    const handleCreateGachaVersion = () => {
+        const nextNum = gachaMachines.length + 1;
+        const newDraft: GachaMachine = {
+            name: `${nextNum}탄 뽑기`,
+            price: 10,
+            isActive: true,
+            items: [
+                { id: `prize_${Date.now()}_1`, name: '1등 상품', probability: 10, description: '' },
+                { id: `prize_${Date.now()}_2`, name: '2등 상품', probability: 30, description: '' },
+                { id: `prize_${Date.now()}_3`, name: '3등 상품', probability: 60, description: '' }
+            ],
+            createdAt: new Date().toISOString()
+        };
+        setSelectedGachaId('');
+        setGachaDraft(newDraft);
+    };
+
+    const handleSaveGachaMachine = async () => {
+        if (!classCode || !gachaDraft) return;
+        if (!gachaDraft.name.trim()) {
+            alert("버전 이름을 입력해주세요.");
+            return;
+        }
+        const validItems = gachaDraft.items.filter(i => i.name.trim() && Number(i.probability) > 0);
+        if (validItems.length === 0) {
+            alert("이름과 확률(0보다 큰 값)이 있는 상품을 최소 1개 이상 입력해주세요.");
+            return;
+        }
+        setSavingGacha(true);
+        try {
+            const savedId = await firebaseService.saveGachaMachine(classCode, {
+                ...gachaDraft,
+                name: gachaDraft.name.trim(),
+                items: validItems
+            });
+            setSelectedGachaId(savedId);
+            await fetchGachaData(classCode);
+            alert("뽑기 설정이 저장되었습니다!");
+        } catch (error) {
+            console.error(error);
+            alert("뽑기 설정 저장 중 오류가 발생했습니다.");
+        } finally {
+            setSavingGacha(false);
+        }
+    };
+
+    const handleDeleteGachaMachine = async (machineId: string) => {
+        if (!classCode) return;
+        if (!confirm("이 뽑기 버전을 삭제하시겠습니까?")) return;
+        try {
+            await firebaseService.deleteGachaMachine(classCode, machineId);
+            setSelectedGachaId('');
+            await fetchGachaData(classCode);
+            alert("삭제되었습니다.");
+        } catch (error) {
+            console.error(error);
+            alert("삭제 중 오류가 발생했습니다.");
+        }
+    };
+
+    const handleAddGachaPrize = () => {
+        if (!gachaDraft) return;
+        setGachaDraft({
+            ...gachaDraft,
+            items: [
+                ...gachaDraft.items,
+                { id: `prize_${Date.now()}`, name: '', probability: 10, description: '', prizeType: 'custom' }
+            ]
+        });
+    };
+
+    const handleUpdateGachaPrize = (idx: number, field: keyof GachaPrize, value: any) => {
+        if (!gachaDraft) return;
+        const nextItems = [...gachaDraft.items];
+        nextItems[idx] = { ...nextItems[idx], [field]: value };
+        setGachaDraft({ ...gachaDraft, items: nextItems });
+    };
+
+    const handleSelectGachaShopItem = (idx: number, shopItemId: string) => {
+        if (!gachaDraft) return;
+        const found = items.find(i => i.id === shopItemId);
+        const nextItems = [...gachaDraft.items];
+        if (found) {
+            nextItems[idx] = {
+                ...nextItems[idx],
+                prizeType: 'shop_item',
+                shopItemId: found.id,
+                name: found.name,
+                imageUrl: found.imageUrl || ''
+            };
+        } else {
+            nextItems[idx] = {
+                ...nextItems[idx],
+                shopItemId: '',
+                name: '',
+                imageUrl: ''
+            };
+        }
+        setGachaDraft({ ...gachaDraft, items: nextItems });
+    };
+
+    const handleRemoveGachaPrize = (idx: number) => {
+        if (!gachaDraft) return;
+        const nextItems = gachaDraft.items.filter((_, i) => i !== idx);
+        setGachaDraft({ ...gachaDraft, items: nextItems });
     };
 
     const handleAssignSeats = () => {
@@ -798,6 +1026,53 @@ export default function AdminShop() {
         } catch (error) {
             console.error(error);
             alert("내보내기 중 오류가 발생했습니다.");
+        }
+    };
+
+    const handleUploadCustomMap = async () => {
+        if (!classCode || !customMapFile) {
+            alert("추가할 광장 맵 이미지를 선택해주세요.");
+            return;
+        }
+        setIsUploadingMap(true);
+        try {
+            const imageUrl = await firebaseService.uploadImage(customMapFile);
+            const fallbackName = customMapFile.name.replace(/\.[^/.]+$/, '') || '사용자 맵';
+            const newMap: CustomSquareMap = {
+                id: `map_${Date.now()}`,
+                name: customMapName.trim() || fallbackName,
+                imageUrl,
+                createdAt: new Date().toISOString()
+            };
+            const updatedCustomMaps = [...(squareConfig.customBackgrounds || []), newMap];
+            await firebaseService.updateSquareConfig(classCode, {
+                customBackgrounds: updatedCustomMaps,
+                background: imageUrl
+            });
+            setCustomMapName('');
+            setCustomMapFile(null);
+            alert("새 광장 맵이 추가되어 바로 적용되었습니다!");
+        } catch (error) {
+            console.error(error);
+            alert("광장 맵 업로드 중 오류가 발생했습니다.");
+        } finally {
+            setIsUploadingMap(false);
+        }
+    };
+
+    const handleDeleteCustomMap = async (mapId: string, imageUrl: string) => {
+        if (!classCode) return;
+        if (!confirm("이 사용자 광장 맵을 삭제하시겠습니까?")) return;
+        try {
+            const updatedCustomMaps = (squareConfig.customBackgrounds || []).filter(m => m.id !== mapId);
+            const nextBackground = squareConfig.background === imageUrl ? 'bg0.png' : squareConfig.background;
+            await firebaseService.updateSquareConfig(classCode, {
+                customBackgrounds: updatedCustomMaps,
+                background: nextBackground
+            });
+        } catch (error) {
+            console.error(error);
+            alert("광장 맵 삭제 중 오류가 발생했습니다.");
         }
     };
 
@@ -1162,9 +1437,10 @@ export default function AdminShop() {
                                                     </div>
                                                     <button
                                                         onClick={() => handleCancelCookieLog(log.id, log)}
-                                                        className="px-2 py-1 bg-red-50 text-red-500 hover:bg-red-100 text-xs font-bold rounded"
+                                                        disabled={cancelingLogId === log.id}
+                                                        className="px-2 py-1 bg-red-50 text-red-500 hover:bg-red-100 text-xs font-bold rounded disabled:opacity-50 disabled:cursor-not-allowed"
                                                     >
-                                                        취소
+                                                        {cancelingLogId === log.id ? '처리중...' : '취소'}
                                                     </button>
                                                 </div>
                                             </div>
@@ -1212,7 +1488,7 @@ export default function AdminShop() {
                                 onClick={() => setActiveTab('students')}
                                 className={`text-xl md:text-2xl font-bold transition-colors ${activeTab === 'students' ? 'text-gray-800' : 'text-gray-400 hover:text-gray-600'}`}
                             >
-                                👨‍🎓 우리 반 아바타 보기
+                                📊 우리반 리포트
                             </button>
                             <button
                                 onClick={() => setActiveTab('tools')}
@@ -2109,19 +2385,173 @@ export default function AdminShop() {
                     </div>
                 ) : activeTab === 'students' ? (
                     <div className="bg-white rounded-xl shadow-sm p-6 mb-8">
-                        <div className="mb-6 border-b pb-4 flex justify-between items-center">
+                        <div className="mb-6 border-b pb-4 flex flex-wrap justify-between items-center gap-3">
                             <h2 className="text-xl font-bold text-gray-800">
-                                우리 반 학생 목록 ({students.length}명)
+                                {showClassCookieLogs
+                                    ? '📜 우리반 쿠키 사용 내역 모아보기'
+                                    : `우리 반 학생 목록 (${students.length}명)`}
                             </h2>
-                            <button
-                                onClick={() => classCode && fetchStudents(classCode)}
-                                className="px-3 py-1 bg-indigo-50 text-indigo-600 rounded-md text-sm font-bold hover:bg-indigo-100 transition-colors"
-                            >
-                                새로고침
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    onClick={() => {
+                                        if (!classCode) return;
+                                        if (showClassCookieLogs) {
+                                            fetchClassCookieLogs(classCode);
+                                        } else {
+                                            fetchStudents(classCode);
+                                        }
+                                    }}
+                                    className="px-3 py-1.5 bg-indigo-50 text-indigo-600 rounded-md text-sm font-bold hover:bg-indigo-100 transition-colors"
+                                >
+                                    새로고침
+                                </button>
+                                <button
+                                    onClick={() => {
+                                        const next = !showClassCookieLogs;
+                                        setShowClassCookieLogs(next);
+                                        if (next && classCode) {
+                                            fetchClassCookieLogs(classCode);
+                                        }
+                                    }}
+                                    className={`px-3 py-1.5 rounded-md text-sm font-bold transition-colors ${
+                                        showClassCookieLogs
+                                            ? 'bg-gray-800 text-white hover:bg-gray-700'
+                                            : 'bg-orange-50 text-orange-600 hover:bg-orange-100'
+                                    }`}
+                                >
+                                    {showClassCookieLogs ? '👨‍🎓 학생 아바타 목록으로' : '📜 우리반 쿠키사용내역 모아보기'}
+                                </button>
+                            </div>
                         </div>
 
-                        {students.length === 0 ? (
+                        {showClassCookieLogs ? (
+                            <div>
+                                {/* 필터 영역 */}
+                                <div className="flex flex-wrap items-center gap-3 mb-4 bg-gray-50 p-3 rounded-lg border border-gray-200">
+                                    <div className="flex items-center gap-2">
+                                        <label className="text-xs font-bold text-gray-600">학생:</label>
+                                        <select
+                                            value={classLogFilterStudent}
+                                            onChange={(e) => {
+                                                setClassLogFilterStudent(e.target.value);
+                                                setClassLogDisplayCount(30);
+                                            }}
+                                            className="px-2.5 py-1.5 bg-white border border-gray-300 rounded-md text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+                                        >
+                                            <option value="all">전체 학생</option>
+                                            {students.map(s => (
+                                                <option key={s.id} value={s.id}>{s.name || '이름 없음'}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <label className="text-xs font-bold text-gray-600">유형:</label>
+                                        <select
+                                            value={classLogFilterType}
+                                            onChange={(e) => {
+                                                setClassLogFilterType(e.target.value);
+                                                setClassLogDisplayCount(30);
+                                            }}
+                                            className="px-2.5 py-1.5 bg-white border border-gray-300 rounded-md text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+                                        >
+                                            <option value="all">전체 유형</option>
+                                            <option value="purchase">🛒 상점 구매</option>
+                                            <option value="donation">❤️ 기부</option>
+                                            <option value="deposit">🏦 예금 가입</option>
+                                            <option value="deposit_claim">💰 예금 만기 수령</option>
+                                            <option value="reward">🎁 선생님 지급/차감</option>
+                                        </select>
+                                    </div>
+                                    <div className="ml-auto text-xs font-bold text-gray-500">
+                                        {(() => {
+                                            const filtered = classCookieLogs.filter(log =>
+                                                (classLogFilterStudent === 'all' || log.studentId === classLogFilterStudent) &&
+                                                (classLogFilterType === 'all' || log.type === classLogFilterType)
+                                            );
+                                            return `총 ${filtered.length}건`;
+                                        })()}
+                                    </div>
+                                </div>
+
+                                {loadingClassCookieLogs ? (
+                                    <div className="text-center py-12 text-gray-500">쿠키 사용 내역을 불러오는 중...</div>
+                                ) : (() => {
+                                    const filteredLogs = classCookieLogs.filter(log =>
+                                        (classLogFilterStudent === 'all' || log.studentId === classLogFilterStudent) &&
+                                        (classLogFilterType === 'all' || log.type === classLogFilterType)
+                                    );
+                                    if (filteredLogs.length === 0) {
+                                        return (
+                                            <div className="text-center py-12 text-gray-500 bg-gray-50 rounded-lg border border-dashed border-gray-200">
+                                                <p>표시할 쿠키 사용 내역이 없습니다.</p>
+                                            </div>
+                                        );
+                                    }
+                                    const visibleLogs = filteredLogs.slice(0, classLogDisplayCount);
+                                    return (
+                                        <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1 custom-scrollbar">
+                                            {visibleLogs.map((log) => {
+                                                const isPositive = ['reward', 'deposit_claim'].includes(log.type)
+                                                    ? Number(log.amount) >= 0
+                                                    : Number(log.amount) < 0;
+                                                const displayAmount = ['reward', 'deposit_claim'].includes(log.type)
+                                                    ? Number(log.amount)
+                                                    : -Number(log.amount);
+                                                const typeIcon =
+                                                    log.type === 'purchase' ? '🛒' :
+                                                    log.type === 'donation' ? '❤️' :
+                                                    log.type === 'deposit' ? '🏦' :
+                                                    log.type === 'deposit_claim' ? '💰' : '🎁';
+                                                return (
+                                                    <div
+                                                        key={`${log.studentId}-${log.id}`}
+                                                        className="flex flex-wrap justify-between items-center gap-3 p-3.5 bg-gray-50 border border-gray-200 rounded-lg hover:bg-white hover:shadow-sm transition-all"
+                                                    >
+                                                        <div className="flex items-center gap-3 min-w-0">
+                                                            <span className="px-2.5 py-1 bg-indigo-100 text-indigo-700 font-bold text-xs rounded-full shrink-0">
+                                                                {log.studentName || '이름 없음'}
+                                                            </span>
+                                                            <div className="min-w-0">
+                                                                <p className="text-sm font-bold text-gray-800 truncate">
+                                                                    {typeIcon} {log.itemName || '알 수 없음'}
+                                                                </p>
+                                                                <p className="text-xs text-gray-400 mt-0.5">
+                                                                    {log.createdAt
+                                                                        ? new Date(log.createdAt).toLocaleString('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+                                                                        : '시간 정보 없음'}
+                                                                </p>
+                                                            </div>
+                                                        </div>
+                                                        <div className="flex items-center gap-3 ml-auto">
+                                                            <span className={`font-black text-base ${isPositive ? 'text-indigo-600' : 'text-orange-500'}`}>
+                                                                {displayAmount > 0 ? `+${displayAmount}` : displayAmount}
+                                                            </span>
+                                                            <button
+                                                                onClick={() => handleDeleteClassCookieLog(log)}
+                                                                disabled={cancelingLogId === log.id}
+                                                                className="px-2.5 py-1 bg-red-50 text-red-600 hover:bg-red-100 text-xs font-bold rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                            >
+                                                                {cancelingLogId === log.id ? '삭제 중...' : '삭제'}
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                            {filteredLogs.length > classLogDisplayCount && (
+                                                <div className="pt-3 text-center">
+                                                    <button
+                                                        onClick={() => setClassLogDisplayCount(prev => prev + 30)}
+                                                        className="px-5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-sm rounded-lg transition-colors border border-indigo-200"
+                                                    >
+                                                        더 보기 ({visibleLogs.length} / {filteredLogs.length}건)
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })()}
+                            </div>
+                        ) : students.length === 0 ? (
                             <div className="text-center py-12 text-gray-500 bg-gray-50 rounded-lg border border-dashed border-gray-200">
                                 <p>학생 데이터가 없습니다.</p>
                             </div>
@@ -2161,14 +2591,18 @@ export default function AdminShop() {
                                 </h2>
                             </div>
                             <div className="flex gap-2">
-                                {!selectedCouponId && (
-                                    <button
-                                        onClick={() => setIsIssuingCoupon(!isIssuingCoupon)}
-                                        className={`px-3 py-1 rounded-md text-sm font-bold transition-colors ${isIssuingCoupon ? 'bg-gray-100 text-gray-600' : 'bg-indigo-50 text-indigo-600 hover:bg-indigo-100'}`}
-                                    >
-                                        {isIssuingCoupon ? '취소' : '🎁 쿠폰 일괄 지급'}
-                                    </button>
-                                )}
+                                <button
+                                    onClick={() => {
+                                        const next = !isIssuingCoupon;
+                                        setIsIssuingCoupon(next);
+                                        if (next && selectedCouponId) {
+                                            setIssueSelectedCoupon(selectedCouponId);
+                                        }
+                                    }}
+                                    className={`px-3 py-1 rounded-md text-sm font-bold transition-colors ${isIssuingCoupon ? 'bg-gray-100 text-gray-600' : 'bg-indigo-50 text-indigo-600 hover:bg-indigo-100'}`}
+                                >
+                                    {isIssuingCoupon ? '취소' : '🎁 쿠폰 일괄 지급'}
+                                </button>
                                 <button
                                     onClick={() => classCode && fetchCoupons(classCode)}
                                     className="px-3 py-1 bg-emerald-50 text-emerald-600 rounded-md text-sm font-bold hover:bg-emerald-100 transition-colors"
@@ -2179,7 +2613,7 @@ export default function AdminShop() {
                         </div>
 
                         {/* 쿠폰 발급 UI */}
-                        {isIssuingCoupon && !selectedCouponId && (
+                        {isIssuingCoupon && (
                             <div className="bg-indigo-50/50 border border-indigo-100 rounded-xl p-5 mb-6">
                                 <h3 className="text-lg font-bold text-indigo-800 mb-4">🎁 쿠폰 일괄 지급하기</h3>
                                 
@@ -2338,12 +2772,20 @@ export default function AdminShop() {
                                                 </label>
                                                 
                                                 {useSelectedStudents.length > 0 && (
-                                                    <button
-                                                        onClick={handleBulkUseCoupons}
-                                                        className="px-4 py-2 bg-emerald-600 text-white font-bold rounded-lg hover:bg-emerald-700 transition-colors shadow-sm text-sm"
-                                                    >
-                                                        선택 학생 {useSelectedStudents.length}명 일괄 사용 완료 처리
-                                                    </button>
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <button
+                                                            onClick={handleBulkGrantCoupons}
+                                                            className="px-4 py-2 bg-indigo-600 text-white font-bold rounded-lg hover:bg-indigo-700 transition-colors shadow-sm text-sm"
+                                                        >
+                                                            선택 학생 {useSelectedStudents.length}명 일괄 지급 (+1)
+                                                        </button>
+                                                        <button
+                                                            onClick={handleBulkUseCoupons}
+                                                            className="px-4 py-2 bg-emerald-600 text-white font-bold rounded-lg hover:bg-emerald-700 transition-colors shadow-sm text-sm"
+                                                        >
+                                                            선택 학생 {useSelectedStudents.length}명 일괄 사용 완료 처리
+                                                        </button>
+                                                    </div>
                                                 )}
                                             </div>
 
@@ -2542,7 +2984,7 @@ export default function AdminShop() {
                                     <span className="text-xs text-gray-400 mt-1 block">(* 0~5번 배경 이미지가 준비되어 있습니다)</span>
                                 </p>
 
-                                <div className="grid grid-cols-2 gap-3">
+                                <div className="grid grid-cols-2 gap-3 mb-5">
                                     {['bg0.png', 'bg1.png', 'bg2.png', 'bg3.png', 'bg4.png', 'bg5.png'].map((bgPath, idx) => (
                                         <button
                                             key={bgPath}
@@ -2573,6 +3015,114 @@ export default function AdminShop() {
                                             </div>
                                         </button>
                                     ))}
+                                </div>
+
+                                {/* 배경 표시 방식 설정 */}
+                                <div className="bg-white p-3.5 rounded-lg border border-blue-100 mb-4">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-sm font-bold text-gray-700">배경 표시 방식</span>
+                                        <div className="flex gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => classCode && firebaseService.updateSquareConfig(classCode, { bgSize: 'cover' })}
+                                                className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${
+                                                    (squareConfig.bgSize || 'cover') === 'cover'
+                                                        ? 'bg-blue-600 text-white'
+                                                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                }`}
+                                            >
+                                                화면 꽉 채우기
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => classCode && firebaseService.updateSquareConfig(classCode, { bgSize: 'contain' })}
+                                                className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${
+                                                    squareConfig.bgSize === 'contain'
+                                                        ? 'bg-blue-600 text-white'
+                                                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                }`}
+                                            >
+                                                이미지 전체 보이기
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* 사용자 추가 광장 맵 목록 */}
+                                {(squareConfig.customBackgrounds && squareConfig.customBackgrounds.length > 0) && (
+                                    <div className="mb-4">
+                                        <h4 className="text-sm font-bold text-gray-700 mb-2">내가 추가한 광장 맵</h4>
+                                        <div className="grid grid-cols-2 gap-3">
+                                            {squareConfig.customBackgrounds.map((customMap) => (
+                                                <div
+                                                    key={customMap.id}
+                                                    onClick={() => classCode && firebaseService.updateSquareConfig(classCode, { background: customMap.imageUrl })}
+                                                    className={`relative aspect-video rounded-lg overflow-hidden border-2 transition-all cursor-pointer ${
+                                                        squareConfig.background === customMap.imageUrl
+                                                            ? 'border-blue-500 shadow-md ring-2 ring-blue-200 ring-offset-1'
+                                                            : 'border-gray-200 hover:border-blue-300 opacity-85 hover:opacity-100'
+                                                    }`}
+                                                >
+                                                    {squareConfig.background === customMap.imageUrl && (
+                                                        <div className="absolute top-2 left-2 z-10 bg-blue-500 text-white text-xs px-2 py-0.5 rounded-full font-bold shadow-sm">
+                                                            현재 적용됨
+                                                        </div>
+                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            handleDeleteCustomMap(customMap.id, customMap.imageUrl);
+                                                        }}
+                                                        title="맵 삭제"
+                                                        className="absolute top-2 right-2 z-10 w-6 h-6 bg-red-500 hover:bg-red-600 text-white rounded-full text-xs font-bold flex items-center justify-center shadow"
+                                                    >
+                                                        ×
+                                                    </button>
+                                                    <img
+                                                        src={getProxyImageUrl(customMap.imageUrl)}
+                                                        alt={customMap.name}
+                                                        className="w-full h-full object-cover"
+                                                    />
+                                                    <div className="absolute bottom-0 left-0 right-0 bg-black/60 p-1 text-white text-xs font-medium text-center truncate px-2 backdrop-blur-sm">
+                                                        {customMap.name}
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {/* 나만의 광장 맵 추가하기 */}
+                                <div className="bg-white p-3.5 rounded-lg border border-blue-100 space-y-2.5">
+                                    <h4 className="text-sm font-bold text-blue-800">+ 나만의 광장 맵 추가하기</h4>
+                                    <div className="flex flex-col sm:flex-row gap-2">
+                                        <input
+                                            type="text"
+                                            placeholder="맵 이름 (예: 우리 반 교실)"
+                                            value={customMapName}
+                                            onChange={(e) => setCustomMapName(e.target.value)}
+                                            className="flex-1 px-3 py-1.5 border border-gray-300 rounded-md text-sm outline-none focus:ring-2 focus:ring-blue-500"
+                                        />
+                                        <input
+                                            type="file"
+                                            accept="image/*"
+                                            onChange={(e) => setCustomMapFile(e.target.files?.[0] || null)}
+                                            className="text-xs text-gray-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-bold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
+                                        />
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={handleUploadCustomMap}
+                                        disabled={isUploadingMap || !customMapFile}
+                                        className={`w-full py-2 rounded-md text-sm font-bold text-white transition-colors ${
+                                            isUploadingMap || !customMapFile
+                                                ? 'bg-gray-300 cursor-not-allowed'
+                                                : 'bg-blue-600 hover:bg-blue-700'
+                                        }`}
+                                    >
+                                        {isUploadingMap ? '업로드 중...' : '맵 업로드 및 바로 적용하기'}
+                                    </button>
                                 </div>
                             </div>
 
@@ -3116,10 +3666,20 @@ export default function AdminShop() {
                                 </button>
                             </div>
                             
-                            {/* 추가 도구 예약석 */}
-                            <div className="border border-dashed border-gray-300 rounded-xl p-6 flex flex-col items-center justify-center text-center text-gray-400 min-h-[220px]">
-                                <div className="text-3xl mb-2 opacity-50">➕</div>
-                                <p className="text-sm font-bold">새로운 툴이<br/>추가될 예정입니다</p>
+                            {/* 확률 뽑기 (뽑기권) */}
+                            <div 
+                                onClick={openGachaModal}
+                                className="border border-purple-200 rounded-xl p-6 hover:shadow-lg transition-all cursor-pointer group bg-purple-50/40 hover:bg-white flex flex-col items-center text-center relative"
+                            >
+                                <span className={`absolute top-3 right-3 text-xs font-bold px-2.5 py-0.5 rounded-full ${featureFlags.isGachaEnabled ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-600'}`}>
+                                    {featureFlags.isGachaEnabled ? '학생에게 보임' : '숨김'}
+                                </span>
+                                <div className="text-5xl mb-4 group-hover:scale-110 transition-transform duration-300">🎰</div>
+                                <h3 className="text-lg font-bold text-gray-800 mb-2">확률 뽑기 (뽑기권)</h3>
+                                <p className="text-sm text-gray-500 mb-4 h-10">상품·확률과 버전을 설정하고<br/>상품별 당첨 학생을 조회합니다.</p>
+                                <button className="mt-auto px-4 py-2 bg-purple-100 text-purple-700 rounded-lg font-bold w-full group-hover:bg-purple-600 group-hover:text-white transition-colors">
+                                    설정 및 조회
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -3401,6 +3961,386 @@ export default function AdminShop() {
                                     </div>
                                 );
                             })()}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Gacha Management Modal */}
+            {isGachaModalOpen && (
+                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in" onClick={() => setIsGachaModalOpen(false)}>
+                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden relative flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
+                        {/* Modal Header */}
+                        <div className="bg-gradient-to-r from-purple-600 to-indigo-600 text-white p-5 flex flex-wrap justify-between items-center gap-3">
+                            <div>
+                                <h2 className="text-2xl font-black flex items-center gap-2">
+                                    <span>🎰</span> 확률 뽑기 (뽑기권) 관리
+                                </h2>
+                                <p className="text-xs text-purple-100 mt-1">버전별 뽑기 상품·확률을 설정하고, 상품별로 당첨된 학생을 확인하세요.</p>
+                            </div>
+                            <div className="flex items-center gap-3">
+                                <label className="flex items-center gap-2 cursor-pointer bg-white/15 px-3 py-1.5 rounded-full hover:bg-white/25 transition-colors">
+                                    <span className="text-xs font-bold">{featureFlags.isGachaEnabled ? '학생 화면에 보이기 ON' : '학생 화면에서 숨김'}</span>
+                                    <input
+                                        type="checkbox"
+                                        className="sr-only peer"
+                                        checked={Boolean(featureFlags.isGachaEnabled)}
+                                        onChange={(e) => {
+                                            const nextFlags = { ...featureFlags, isGachaEnabled: e.target.checked };
+                                            setFeatureFlags(nextFlags);
+                                            if (classCode) firebaseService.updateFeatureFlags(classCode, nextFlags);
+                                        }}
+                                    />
+                                    <div className={`w-10 h-5 rounded-full relative transition-colors ${featureFlags.isGachaEnabled ? 'bg-green-400' : 'bg-gray-400'}`}>
+                                        <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 transition-transform ${featureFlags.isGachaEnabled ? 'translate-x-5' : 'translate-x-0.5'}`}></div>
+                                    </div>
+                                </label>
+                                <button onClick={() => setIsGachaModalOpen(false)} className="text-white/80 hover:text-white p-1 rounded-full hover:bg-white/10">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Sub-tabs */}
+                        <div className="flex border-b bg-gray-50 px-6 pt-3 gap-2">
+                            <button
+                                onClick={() => setGachaModalTab('settings')}
+                                className={`px-4 py-2 font-bold text-sm rounded-t-lg border-b-2 transition-colors ${gachaModalTab === 'settings' ? 'bg-white text-purple-700 border-purple-600' : 'text-gray-500 border-transparent hover:text-gray-700'}`}
+                            >
+                                ⚙️ 버전 · 상품 · 확률 설정
+                            </button>
+                            <button
+                                onClick={() => {
+                                    setGachaModalTab('history');
+                                    if (classCode) fetchGachaData(classCode);
+                                }}
+                                className={`px-4 py-2 font-bold text-sm rounded-t-lg border-b-2 transition-colors ${gachaModalTab === 'history' ? 'bg-white text-purple-700 border-purple-600' : 'text-gray-500 border-transparent hover:text-gray-700'}`}
+                            >
+                                🏆 상품별 얻어간 학생 조회 ({gachaHistory.length}건)
+                            </button>
+                        </div>
+
+                        <div className="p-6 overflow-y-auto custom-scrollbar flex-1">
+                            {loadingGacha ? (
+                                <div className="text-center py-12 text-gray-500">불러오는 중...</div>
+                            ) : gachaModalTab === 'settings' ? (
+                                <div className="space-y-6">
+                                    {/* 버전 선택 / 추가 바 */}
+                                    <div className="flex flex-wrap items-center gap-2 bg-purple-50/70 p-3.5 rounded-xl border border-purple-100">
+                                        <span className="text-sm font-bold text-purple-900 mr-1">뽑기 버전:</span>
+                                        {gachaMachines.map((m) => (
+                                            <button
+                                                key={m.id}
+                                                onClick={() => {
+                                                    setSelectedGachaId(m.id!);
+                                                    setGachaDraft(JSON.parse(JSON.stringify(m)));
+                                                }}
+                                                className={`px-3 py-1.5 rounded-lg text-sm font-bold transition-all flex items-center gap-1.5 ${
+                                                    selectedGachaId === m.id
+                                                        ? 'bg-purple-600 text-white shadow-sm'
+                                                        : 'bg-white text-gray-700 border border-gray-200 hover:border-purple-300'
+                                                }`}
+                                            >
+                                                <span>{m.name}</span>
+                                                <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                                                    selectedGachaId === m.id
+                                                        ? 'bg-white/20 text-white'
+                                                        : m.isActive ? 'bg-green-100 text-green-700' : 'bg-gray-200 text-gray-500'
+                                                }`}>
+                                                    {m.isActive ? '노출' : '숨김'}
+                                                </span>
+                                            </button>
+                                        ))}
+                                        <button
+                                            onClick={handleCreateGachaVersion}
+                                            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm font-bold transition-colors ml-auto"
+                                        >
+                                            + 새 버전 추가
+                                        </button>
+                                    </div>
+
+                                    {!gachaDraft ? (
+                                        <div className="text-center py-12 text-gray-500 bg-gray-50 rounded-xl border border-dashed border-gray-200">
+                                            <p className="font-bold mb-2">아직 등록된 뽑기 버전이 없습니다.</p>
+                                            <p className="text-sm">오른쪽 위의 `+ 새 버전 추가` 버튼을 눌러 첫 뽑기권을 만들어 보세요!</p>
+                                        </div>
+                                    ) : (
+                                        <div className="space-y-5">
+                                            {/* 기본 설정 */}
+                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-gray-50 p-4 rounded-xl border border-gray-200">
+                                                <div>
+                                                    <label className="block text-xs font-bold text-gray-600 mb-1">버전 이름</label>
+                                                    <input
+                                                        type="text"
+                                                        value={gachaDraft.name}
+                                                        onChange={(e) => setGachaDraft({ ...gachaDraft, name: e.target.value })}
+                                                        placeholder="예: 1탄 간식 뽑기"
+                                                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-bold text-gray-600 mb-1">1회 뽑기권 가격 (쿠키)</label>
+                                                    <input
+                                                        type="number"
+                                                        min={0}
+                                                        value={gachaDraft.price}
+                                                        onChange={(e) => setGachaDraft({ ...gachaDraft, price: Math.max(0, Number(e.target.value)) })}
+                                                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500"
+                                                    />
+                                                </div>
+                                                <div className="flex flex-col justify-end">
+                                                    <label className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-lg border border-gray-300 cursor-pointer">
+                                                        <span className="text-sm font-bold text-gray-700">이 버전 보이기</span>
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={gachaDraft.isActive}
+                                                            onChange={(e) => setGachaDraft({ ...gachaDraft, isActive: e.target.checked })}
+                                                            className="w-4 h-4 text-purple-600 rounded"
+                                                        />
+                                                    </label>
+                                                </div>
+                                            </div>
+
+                                            {/* 상품 & 확률 목록 */}
+                                            <div>
+                                                <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+                                                    <h3 className="font-bold text-gray-800 flex items-center gap-2">
+                                                        <span>🎁 상품 및 확률 설정</span>
+                                                        {(() => {
+                                                            const totalProb = gachaDraft.items.reduce((s, item) => s + (Number(item.probability) || 0), 0);
+                                                            const rounded = Math.round(totalProb * 100) / 100;
+                                                            return (
+                                                                <span className={`text-xs px-2.5 py-0.5 rounded-full font-bold ${
+                                                                    Math.abs(rounded - 100) < 0.01
+                                                                        ? 'bg-green-100 text-green-700'
+                                                                        : 'bg-amber-100 text-amber-700'
+                                                                }`}>
+                                                                    총 확률: {rounded}% {Math.abs(rounded - 100) >= 0.01 && '(100% 권장)'}
+                                                                </span>
+                                                            );
+                                                        })()}
+                                                    </h3>
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleAddGachaPrize}
+                                                        className="px-3 py-1.5 bg-purple-100 hover:bg-purple-200 text-purple-700 font-bold text-xs rounded-lg transition-colors"
+                                                    >
+                                                        + 상품 추가
+                                                    </button>
+                                                </div>
+
+                                                <div className="space-y-2.5">
+                                                    {gachaDraft.items.map((prize, idx) => (
+                                                        <div key={prize.id} className="bg-white p-3 rounded-xl border border-gray-200 space-y-2">
+                                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                                <div className="flex items-center gap-1.5">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            const nextItems = [...gachaDraft.items];
+                                                                            nextItems[idx] = { ...nextItems[idx], prizeType: 'custom', shopItemId: undefined, imageUrl: undefined };
+                                                                            setGachaDraft({ ...gachaDraft, items: nextItems });
+                                                                        }}
+                                                                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors ${
+                                                                            (prize.prizeType || 'custom') === 'custom'
+                                                                                ? 'bg-purple-600 text-white'
+                                                                                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                                        }`}
+                                                                    >
+                                                                        직접 입력
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            const nextItems = [...gachaDraft.items];
+                                                                            nextItems[idx] = { ...nextItems[idx], prizeType: 'shop_item' };
+                                                                            setGachaDraft({ ...gachaDraft, items: nextItems });
+                                                                        }}
+                                                                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors ${
+                                                                            prize.prizeType === 'shop_item'
+                                                                                ? 'bg-indigo-600 text-white'
+                                                                                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                                        }`}
+                                                                    >
+                                                                        상점 아이템 선택
+                                                                    </button>
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleRemoveGachaPrize(idx)}
+                                                                    className="px-2 py-0.5 text-red-500 hover:bg-red-50 rounded-lg font-bold text-sm"
+                                                                    title="상품 삭제"
+                                                                >
+                                                                    삭제 ×
+                                                                </button>
+                                                            </div>
+
+                                                            <div className="grid grid-cols-12 gap-2 items-center">
+                                                                <div className="col-span-12 sm:col-span-5">
+                                                                    {prize.prizeType === 'shop_item' ? (
+                                                                        <select
+                                                                            value={prize.shopItemId || ''}
+                                                                            onChange={(e) => handleSelectGachaShopItem(idx, e.target.value)}
+                                                                            className="w-full px-3 py-1.5 border border-indigo-300 bg-indigo-50/40 rounded-lg text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500"
+                                                                        >
+                                                                            <option value="">-- 상점 아이템을 선택하세요 --</option>
+                                                                            {items.filter(i => !i.isDonation).map(shopItem => (
+                                                                                <option key={shopItem.id} value={shopItem.id}>
+                                                                                    {shopItem.name} ({shopItem.isConsumable ? '쿠폰' : shopItem.category || '아이템'})
+                                                                                </option>
+                                                                            ))}
+                                                                        </select>
+                                                                    ) : (
+                                                                        <input
+                                                                            type="text"
+                                                                            value={prize.name}
+                                                                            onChange={(e) => handleUpdateGachaPrize(idx, 'name', e.target.value)}
+                                                                            placeholder="상품명 직접 입력 (예: 자유시간 10분)"
+                                                                            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500"
+                                                                        />
+                                                                    )}
+                                                                </div>
+                                                                <div className="col-span-5 sm:col-span-2 flex items-center gap-1">
+                                                                    <input
+                                                                        type="number"
+                                                                        min={0}
+                                                                        step="0.1"
+                                                                        value={prize.probability}
+                                                                        onChange={(e) => handleUpdateGachaPrize(idx, 'probability', Math.max(0, Number(e.target.value)))}
+                                                                        className="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg text-sm font-bold text-right outline-none focus:ring-2 focus:ring-purple-500"
+                                                                    />
+                                                                    <span className="text-xs font-bold text-gray-500">%</span>
+                                                                </div>
+                                                                <div className="col-span-7 sm:col-span-5">
+                                                                    <input
+                                                                        type="text"
+                                                                        value={prize.description || ''}
+                                                                        onChange={(e) => handleUpdateGachaPrize(idx, 'description', e.target.value)}
+                                                                        placeholder="설명 (선택)"
+                                                                        className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm outline-none focus:ring-2 focus:ring-purple-500"
+                                                                    />
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                    {gachaDraft.items.length === 0 && (
+                                                        <p className="text-center text-sm text-gray-400 py-6 bg-gray-50 rounded-xl border border-dashed">상품을 추가해 주세요.</p>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            {/* 저장 / 삭제 버튼 */}
+                                            <div className="flex justify-between items-center pt-3 border-t">
+                                                {gachaDraft.id ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDeleteGachaMachine(gachaDraft.id!)}
+                                                        className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-600 font-bold text-sm rounded-lg transition-colors"
+                                                    >
+                                                        이 버전 삭제
+                                                    </button>
+                                                ) : <div />}
+                                                <button
+                                                    type="button"
+                                                    onClick={handleSaveGachaMachine}
+                                                    disabled={savingGacha}
+                                                    className="px-6 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md transition-colors disabled:bg-gray-300"
+                                                >
+                                                    {savingGacha ? '저장 중...' : '설정 저장하기'}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            ) : (
+                                /* 상품별 얻어간 학생 조회 탭 */
+                                <div className="space-y-5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-50 p-3 rounded-xl border border-gray-200">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-xs font-bold text-gray-600">조회 범위:</span>
+                                            <button
+                                                onClick={() => setGachaHistoryFilter('selected')}
+                                                className={`px-3 py-1 rounded-md text-xs font-bold ${gachaHistoryFilter === 'selected' ? 'bg-purple-600 text-white' : 'bg-white text-gray-600 border'}`}
+                                            >
+                                                현재 선택 버전 ({gachaMachines.find(m => m.id === selectedGachaId)?.name || '없음'})
+                                            </button>
+                                            <button
+                                                onClick={() => setGachaHistoryFilter('all')}
+                                                className={`px-3 py-1 rounded-md text-xs font-bold ${gachaHistoryFilter === 'all' ? 'bg-purple-600 text-white' : 'bg-white text-gray-600 border'}`}
+                                            >
+                                                전체 버전
+                                            </button>
+                                        </div>
+                                        <button
+                                            onClick={() => classCode && fetchGachaData(classCode)}
+                                            className="px-3 py-1 bg-indigo-50 text-indigo-600 rounded-md text-xs font-bold hover:bg-indigo-100"
+                                        >
+                                            새로고침
+                                        </button>
+                                    </div>
+
+                                    {(() => {
+                                        const scopedHistory = gachaHistoryFilter === 'selected' && selectedGachaId
+                                            ? gachaHistory.filter(h => h.machineId === selectedGachaId)
+                                            : gachaHistory;
+
+                                        if (scopedHistory.length === 0) {
+                                            return (
+                                                <div className="text-center py-12 text-gray-400 bg-gray-50 rounded-xl border border-dashed">
+                                                    아직 뽑기 당첨 내역이 없습니다.
+                                                </div>
+                                            );
+                                        }
+
+                                        // Group by prizeName -> studentCode
+                                        const prizeGroups: Record<string, { prizeName: string; totalCount: number; students: Record<string, { studentName: string; count: number; lastWonAt: string }> }> = {};
+                                        scopedHistory.forEach((h) => {
+                                            const key = h.prizeName || '알 수 없는 상품';
+                                            if (!prizeGroups[key]) {
+                                                prizeGroups[key] = { prizeName: key, totalCount: 0, students: {} };
+                                            }
+                                            prizeGroups[key].totalCount += 1;
+                                            const sKey = h.studentCode || h.studentName;
+                                            if (!prizeGroups[key].students[sKey]) {
+                                                prizeGroups[key].students[sKey] = {
+                                                    studentName: h.studentName || '이름 없음',
+                                                    count: 0,
+                                                    lastWonAt: h.createdAt
+                                                };
+                                            }
+                                            prizeGroups[key].students[sKey].count += 1;
+                                            if (h.createdAt > prizeGroups[key].students[sKey].lastWonAt) {
+                                                prizeGroups[key].students[sKey].lastWonAt = h.createdAt;
+                                            }
+                                        });
+
+                                        return (
+                                            <div className="space-y-4">
+                                                {Object.values(prizeGroups).map((group) => (
+                                                    <div key={group.prizeName} className="bg-white border border-purple-100 rounded-xl p-4 shadow-sm">
+                                                        <div className="flex justify-between items-center mb-3 pb-2 border-b border-gray-100">
+                                                            <h4 className="font-bold text-gray-800 text-base flex items-center gap-2">
+                                                                <span>🎁</span> {group.prizeName}
+                                                            </h4>
+                                                            <span className="px-2.5 py-0.5 bg-purple-100 text-purple-700 text-xs font-bold rounded-full">
+                                                                총 {group.totalCount}회 당첨
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex flex-wrap gap-2">
+                                                            {Object.entries(group.students).map(([sCode, info]) => (
+                                                                <div key={sCode} className="px-3 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-sm flex items-center gap-2">
+                                                                    <span className="font-bold text-gray-800">{info.studentName}</span>
+                                                                    <span className="text-xs font-bold text-purple-600 bg-purple-50 px-1.5 py-0.5 rounded">{info.count}회</span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        );
+                                    })()}
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

@@ -51,9 +51,10 @@ export default function SquareSystem() {
     // Pre-define default square config
     const [squareConfig, setSquareConfig] = useState<{ 
         background: string;
+        bgSize?: 'cover' | 'contain';
         isRestricted?: boolean;
         allowedTimeSlots?: { start: string, end: string }[];
-    }>({ background: 'bg.png' });
+    }>({ background: 'bg.png', bgSize: 'cover' });
 
     useEffect(() => {
         const storedClass = localStorage.getItem('classCode');
@@ -109,6 +110,7 @@ export default function SquareSystem() {
             if (config) {
                 setSquareConfig({ 
                     background: config.background || 'bg.png',
+                    bgSize: config.bgSize || 'cover',
                     isRestricted: config.isRestricted,
                     allowedTimeSlots: config.allowedTimeSlots
                 });
@@ -368,9 +370,16 @@ export default function SquareSystem() {
 
                 {/* Main Square Area (Avatars) */}
                 <div
-                    className="flex-1 relative p-8 pt-24 overflow-y-auto custom-scrollbar bg-cover bg-center bg-no-repeat transition-all duration-500"
+                    className="flex-1 relative p-8 pt-24 overflow-y-auto custom-scrollbar bg-center bg-no-repeat transition-all duration-500"
                     style={{
-                        backgroundImage: `url('/images/square/${squareConfig.background || 'bg.png'}')`,
+                        backgroundImage: `url('${
+                            (squareConfig.background || 'bg.png').startsWith('http')
+                                ? getProxyImageUrl(squareConfig.background)
+                                : (squareConfig.background || 'bg.png').startsWith('/')
+                                    ? squareConfig.background
+                                    : `/images/square/${squareConfig.background || 'bg.png'}`
+                        }')`,
+                        backgroundSize: squareConfig.bgSize || 'cover',
                         backgroundColor: '#d1fae5' // fallback green-50
                     }}
                 >

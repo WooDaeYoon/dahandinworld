@@ -70,9 +70,12 @@ schools/
                     ├── chat/                   # Square real-time chat logs
                     ├── teacherMessages/        # Private letters sent to the teacher
                     ├── thermometers/           # Custom thermometer donation goals (includes contributors map)
+                    ├── gachaMachines/          # Gacha versions, ticket price, active flag, prizes & probabilities
+                    ├── gachaHistory/           # Gacha draw history (machineId, prizeName, studentCode, studentName)
                     ├── square_online/          # Real-time presences in Square
                     ├── settings/
-                    │   ├── shop/               # Configs (e.g., square background)
+                    │   ├── shop/               # Configs (e.g., hidden global items)
+                    │   ├── square/             # Square map config (background, customBackgrounds, bgSize, isRestricted, allowedTimeSlots)
                     │   └── bank/               # Bank settings (interest rates for 7, 14, 28 days)
                     └── students/               # Class roster
                         └── {studentCode}/      # Student stats, cookies, equipped items

@@ -1,7 +1,7 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { firebaseService, ShopItem, Thermometer } from '@/lib/firebase/core';
+import { useState, useEffect, useRef } from 'react';
+import { firebaseService, ShopItem, Thermometer, FeatureFlags, GachaMachine, GachaPrize } from '@/lib/firebase/core';
 import { dahandinClient } from '@/lib/dahandin/client';
 import { DahandinBadge } from '@/types';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
@@ -25,11 +25,21 @@ export default function StudentShop() {
     const [thermometers, setThermometers] = useState<Thermometer[]>([]);
     
     // Feature Flags
-    const [featureFlags, setFeatureFlags] = useState<{ isThermometerEnabled: boolean, isBankEnabled: boolean, isSquareEnabled: boolean }>({
+    const [featureFlags, setFeatureFlags] = useState<FeatureFlags>({
         isThermometerEnabled: true,
         isBankEnabled: true,
-        isSquareEnabled: true
+        isSquareEnabled: true,
+        isGachaEnabled: false
     });
+
+    // Gacha State
+    const [isGachaModalOpen, setIsGachaModalOpen] = useState(false);
+    const [gachaMachines, setGachaMachines] = useState<GachaMachine[]>([]);
+    const [selectedGachaId, setSelectedGachaId] = useState<string>('');
+    const [loadingGacha, setLoadingGacha] = useState(false);
+    const [isDrawingGacha, setIsDrawingGacha] = useState(false);
+    const drawingGachaRef = useRef(false);
+    const [gachaResult, setGachaResult] = useState<GachaPrize | null>(null);
 
     const [inventory, setInventory] = useState<ShopItem[]>([]);
     const [equippedItems, setEquippedItems] = useState<Record<string, ShopItem>>({});
@@ -456,6 +466,57 @@ export default function StudentShop() {
     const filteredInventory = inventory.filter(item => selectedCategory === 'all' || item.category === selectedCategory);
 
 
+    const openGachaModal = async () => {
+        if (!classCode) return;
+        setIsGachaModalOpen(true);
+        setGachaResult(null);
+        setLoadingGacha(true);
+        try {
+            const machines = await firebaseService.getGachaMachines(classCode);
+            const activeMachines = machines.filter(m => m.isActive !== false);
+            setGachaMachines(activeMachines);
+            if (activeMachines.length > 0) {
+                setSelectedGachaId(activeMachines[0].id!);
+            } else {
+                setSelectedGachaId('');
+            }
+        } catch (error) {
+            console.error("Failed to fetch gacha machines:", error);
+        } finally {
+            setLoadingGacha(false);
+        }
+    };
+
+    const handleDrawGacha = async () => {
+        if (!classCode || !studentCode || isDrawingGacha || drawingGachaRef.current) return;
+        const machine = gachaMachines.find(m => m.id === selectedGachaId);
+        if (!machine) return;
+
+        if (realCookies < machine.price) {
+            alert(`쿠키가 부족합니다. (필요: ${machine.price}🍪, 보유: ${realCookies}🍪)`);
+            return;
+        }
+        if (!confirm(`'${machine.name}' 뽑기권을 ${machine.price}쿠키로 구매하여 뽑으시겠습니까?`)) return;
+
+        drawingGachaRef.current = true;
+        setIsDrawingGacha(true);
+        setGachaResult(null);
+        try {
+            const prize = await firebaseService.drawGacha(classCode, studentCode, studentName, machine);
+            setUsedCookies(prev => prev + machine.price);
+            if (prize.prizeType === 'shop_item') {
+                fetchInventory(studentCode, classCode);
+            }
+            setGachaResult(prize);
+        } catch (error: any) {
+            console.error(error);
+            alert(error?.message || "뽑기 진행 중 오류가 발생했습니다.");
+        } finally {
+            drawingGachaRef.current = false;
+            setIsDrawingGacha(false);
+        }
+    };
+
     const handleLogout = () => {
         const cache = localStorage.getItem('studentLoginCache');
         localStorage.clear(); // Clear all
@@ -657,6 +718,14 @@ export default function StudentShop() {
                                 >
                                     <span>💡</span> 아이템 제안하기
                                 </button>
+                                {featureFlags.isGachaEnabled && (
+                                    <button
+                                        onClick={openGachaModal}
+                                        className="px-3 py-1.5 bg-purple-100 text-purple-700 border border-purple-200 rounded-lg text-sm font-bold hover:bg-purple-200 transition-colors flex items-center gap-1"
+                                    >
+                                        <span>🎰</span> 뽑기
+                                    </button>
+                                )}
                                 {featureFlags.isBankEnabled && (
                                     <button
                                         onClick={() => window.location.href = '/bank'}
@@ -1063,6 +1132,117 @@ export default function StudentShop() {
                             <p className="text-xs text-gray-500 mt-4 text-center">
                                 등록 전 아이템 위치와 크기가<br/>잘 맞는지 확인해주세요!
                             </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Student Gacha Modal */}
+            {isGachaModalOpen && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" onClick={() => setIsGachaModalOpen(false)}>
+                    <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden relative flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
+                        <div className="bg-gradient-to-r from-purple-600 to-indigo-600 text-white p-5 flex justify-between items-center">
+                            <div>
+                                <h2 className="text-xl font-black flex items-center gap-2">
+                                    <span>🎰</span> 행운의 뽑기
+                                </h2>
+                                <p className="text-xs text-purple-100 mt-0.5">보유 쿠키: 🍪 {realCookies}개</p>
+                            </div>
+                            <button onClick={() => setIsGachaModalOpen(false)} className="text-white/80 hover:text-white text-2xl font-bold leading-none">&times;</button>
+                        </div>
+
+                        <div className="p-6 overflow-y-auto custom-scrollbar space-y-5">
+                            {loadingGacha ? (
+                                <div className="text-center py-10 text-gray-500">뽑기 목록을 불러오는 중...</div>
+                            ) : gachaMachines.length === 0 ? (
+                                <div className="text-center py-10 text-gray-400 bg-gray-50 rounded-xl border border-dashed">
+                                    현재 열려있는 뽑기가 없습니다.
+                                </div>
+                            ) : (
+                                <>
+                                    {/* 버전 선택 */}
+                                    <div className="flex flex-wrap gap-2">
+                                        {gachaMachines.map((m) => (
+                                            <button
+                                                key={m.id}
+                                                onClick={() => {
+                                                    setSelectedGachaId(m.id!);
+                                                    setGachaResult(null);
+                                                }}
+                                                className={`px-3.5 py-2 rounded-xl text-sm font-bold transition-all ${
+                                                    selectedGachaId === m.id
+                                                        ? 'bg-purple-600 text-white shadow-md'
+                                                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                                                }`}
+                                            >
+                                                {m.name} ({m.price}🍪)
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    {(() => {
+                                        const currentMachine = gachaMachines.find(m => m.id === selectedGachaId);
+                                        if (!currentMachine) return null;
+                                        const totalWeight = currentMachine.items.reduce((s, i) => s + (Number(i.probability) || 0), 0) || 1;
+                                        return (
+                                            <div className="space-y-4">
+                                                {/* 당첨 결과 배너 */}
+                                                {gachaResult && (
+                                                    <div className="bg-gradient-to-br from-yellow-50 to-purple-50 border-2 border-purple-300 rounded-2xl p-5 text-center animate-bounce-slight">
+                                                        <div className="text-4xl mb-2">🎉</div>
+                                                        <div className="text-xs font-bold text-purple-600 mb-1">축하합니다! 당첨 상품</div>
+                                                        {gachaResult.imageUrl && (
+                                                            <img src={getProxyImageUrl(gachaResult.imageUrl)} alt={gachaResult.name} className="w-16 h-16 object-contain mx-auto my-2 rounded-lg bg-white p-1 border" />
+                                                        )}
+                                                        <div className="text-2xl font-black text-gray-900">{gachaResult.name}</div>
+                                                        {gachaResult.prizeType === 'shop_item' && (
+                                                            <p className="text-xs font-bold text-indigo-600 mt-1">🎒 내 보관함에 자동으로 지급되었습니다!</p>
+                                                        )}
+                                                        {gachaResult.description && (
+                                                            <p className="text-xs text-gray-500 mt-1">{gachaResult.description}</p>
+                                                        )}
+                                                    </div>
+                                                )}
+
+                                                {/* 확률표 */}
+                                                <div className="bg-gray-50 rounded-xl p-4 border border-gray-200">
+                                                    <h3 className="text-xs font-bold text-gray-500 mb-2.5">📋 상품 및 당첨 확률</h3>
+                                                    <div className="space-y-1.5">
+                                                        {currentMachine.items.map((prize) => {
+                                                            const pct = Math.round((Number(prize.probability) / totalWeight) * 1000) / 10;
+                                                            return (
+                                                                <div key={prize.id} className="flex justify-between items-center bg-white px-3 py-2 rounded-lg border border-gray-100 text-sm">
+                                                                    <div>
+                                                                        <span className="font-bold text-gray-800">{prize.name}</span>
+                                                                        {prize.description && <span className="text-xs text-gray-400 ml-2">{prize.description}</span>}
+                                                                    </div>
+                                                                    <span className="font-bold text-purple-600 text-xs bg-purple-50 px-2 py-0.5 rounded-full">{pct}%</span>
+                                                                </div>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+
+                                                <button
+                                                    onClick={handleDrawGacha}
+                                                    disabled={isDrawingGacha || realCookies < currentMachine.price}
+                                                    className={`w-full py-3.5 rounded-xl font-black text-white shadow-lg transition-all ${
+                                                        isDrawingGacha || realCookies < currentMachine.price
+                                                            ? 'bg-gray-300 cursor-not-allowed'
+                                                            : 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700'
+                                                    }`}
+                                                >
+                                                    {isDrawingGacha
+                                                        ? '뽑는 중...'
+                                                        : realCookies < currentMachine.price
+                                                            ? `쿠키가 부족합니다 (${currentMachine.price}🍪 필요)`
+                                                            : `🎟️ ${currentMachine.price}쿠키로 뽑기!`}
+                                                </button>
+                                            </div>
+                                        );
+                                    })()}
+                                </>
+                            )}
                         </div>
                     </div>
                 </div>
