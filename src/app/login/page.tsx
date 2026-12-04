@@ -20,6 +20,7 @@ export default function LoginPage() {
 
     // --- TEACHER STATE ---
     const [apiKey, setApiKey] = useState('');
+    const [showApiKey, setShowApiKey] = useState(false);
     const [teacherId, setTeacherId] = useState('');
     const [schoolName, setSchoolName] = useState('');
     const [teacherName, setTeacherName] = useState('');
@@ -79,6 +80,7 @@ export default function LoginPage() {
         setIsStudentAgreed(false);
 
         setApiKey('');
+        setShowApiKey(false);
         setTeacherId('');
         setSchoolName('');
         setTeacherName('');
@@ -450,13 +452,22 @@ export default function LoginPage() {
                                     className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-gray-500 outline-none font-bold text-lg mb-4"
                                 />
                                 <label className="block text-sm font-bold text-gray-700 mb-2">다했니 API Key (비밀번호)</label>
-                                <input
-                                    type="text"
-                                    value={apiKey}
-                                    onChange={(e) => setApiKey(e.target.value)}
-                                    placeholder="본인의 API Key를 입력하세요"
-                                    className="w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-gray-500 outline-none text-sm"
-                                />
+                                <div className="relative">
+                                    <input
+                                        type={showApiKey ? 'text' : 'password'}
+                                        value={apiKey}
+                                        onChange={(e) => setApiKey(e.target.value)}
+                                        placeholder="본인의 API Key를 입력하세요"
+                                        className="w-full px-4 py-3 pr-20 border border-gray-300 rounded-xl focus:ring-2 focus:ring-gray-500 outline-none text-sm"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowApiKey(prev => !prev)}
+                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 text-xs font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors"
+                                    >
+                                        {showApiKey ? '숨기기' : '보이기'}
+                                    </button>
+                                </div>
                                 <p className="text-xs text-red-500 mt-2 font-bold">※ 학생들의 무단 접속 방지를 위해 API Key 인증이 필요합니다.</p>
                                 <p className="text-xs text-gray-500 mt-1">💡 API Key는 다했니 오른쪽 상단 <span className="font-bold text-gray-700">[내정보] - [다했니 API 센터]</span>에서 발급이 가능합니다.</p>
                             </div>
@@ -526,14 +537,24 @@ export default function LoginPage() {
                                 <label className="block text-sm font-bold text-gray-700 mb-2">다했니 API Key</label>
                                 <p className="text-xs text-gray-500 mb-3">💡 API Key는 다했니 오른쪽 상단 <span className="font-bold text-gray-700">[내정보] - [다했니 API 센터]</span>에서 발급이 가능합니다.</p>
                                 <div className="flex gap-2">
-                                    <input
-                                        type="text"
-                                        value={apiKey}
-                                        onChange={(e) => setApiKey(e.target.value)}
-                                        placeholder="API Key 입력"
-                                        className="flex-1 px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-gray-500 outline-none"
-                                        disabled={isVerified}
-                                    />
+                                    <div className="relative flex-1">
+                                        <input
+                                            type={showApiKey ? 'text' : 'password'}
+                                            value={apiKey}
+                                            onChange={(e) => setApiKey(e.target.value)}
+                                            placeholder="API Key 입력"
+                                            className="w-full px-4 py-3 pr-20 border border-gray-300 rounded-xl focus:ring-2 focus:ring-gray-500 outline-none"
+                                            disabled={isVerified}
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => setShowApiKey(prev => !prev)}
+                                            disabled={isVerified}
+                                            className="absolute right-2.5 top-1/2 -translate-y-1/2 px-2.5 py-1 text-xs font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg transition-colors disabled:opacity-50"
+                                        >
+                                            {showApiKey ? '숨기기' : '보이기'}
+                                        </button>
+                                    </div>
                                     <button
                                         onClick={handleVerifyApiKey}
                                         disabled={loading || isVerified || !apiKey}
