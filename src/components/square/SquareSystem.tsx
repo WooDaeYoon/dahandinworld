@@ -247,8 +247,8 @@ export default function SquareSystem() {
             if (storedApiKey) {
                 const response = await dahandinClient.getStudentTotal(sCode, storedApiKey);
                 if (response.result && response.data) {
-                    level = Math.floor(response.data.cookie / 10);
-                    localStorage.setItem('studentTotalCookie', response.data.cookie.toString());
+                    level = Math.floor((response.data.cookie ?? 0) / 10);
+                    localStorage.setItem('studentTotalCookie', (response.data.cookie ?? 0).toString());
                 } else {
                     const storedTotalCookie = localStorage.getItem('studentTotalCookie');
                     level = storedTotalCookie ? Math.floor(Number(storedTotalCookie) / 10) : 1;

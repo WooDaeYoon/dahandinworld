@@ -126,11 +126,11 @@ export default function StudentShop() {
             const response = await dahandinClient.getStudentTotal(code, key);
             if (response.result && response.data) {
                 // Swap: cookie is Total (120), totalCookie is Remaining (106) based on user feedback
-                setCookies(response.data.totalCookie);
-                setTotalAccumulatedCookies(response.data.cookie);
+                setCookies(response.data.totalCookie ?? 0);
+                setTotalAccumulatedCookies(response.data.cookie ?? 0);
                 setBadges(response.data.badges || {});
-                localStorage.setItem('studentCookie', response.data.totalCookie.toString());
-                localStorage.setItem('studentTotalCookie', response.data.cookie.toString());
+                localStorage.setItem('studentCookie', (response.data.totalCookie ?? 0).toString());
+                localStorage.setItem('studentTotalCookie', (response.data.cookie ?? 0).toString());
 
                 // Sync Name to Firestore
                 await firebaseService.syncStudentData(cCode, code, response.data.name);

@@ -266,12 +266,12 @@ export default function LoginPage() {
 
                 localStorage.setItem('apiKey', teacherInfo.apiKey);
                 localStorage.setItem('userRole', 'student');
-                localStorage.setItem('studentCode', studentData.code);
-                localStorage.setItem('studentName', studentData.name);
-                localStorage.setItem('studentNumber', studentData.number.toString());
-                localStorage.setItem('studentCookie', studentData.totalCookie.toString());
-                localStorage.setItem('classCode', teacherInfo.classCode);
-                localStorage.setItem('className', teacherInfo.className);
+                localStorage.setItem('studentCode', studentData.code || sCode);
+                localStorage.setItem('studentName', studentData.name || '');
+                localStorage.setItem('studentNumber', (studentData.number ?? '').toString());
+                localStorage.setItem('studentCookie', (studentData.totalCookie ?? 0).toString());
+                localStorage.setItem('classCode', teacherInfo.classCode || '');
+                localStorage.setItem('className', teacherInfo.className || '');
 
                 // Update Login Cache
                 const tInfoId = loginTeacherId || studentTeacherId || teacherInfo.teacherId;
