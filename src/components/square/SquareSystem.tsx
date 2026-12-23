@@ -75,6 +75,10 @@ export default function SquareSystem() {
                 }
             });
         } else {
+            localStorage.removeItem('userRole');
+            localStorage.removeItem('studentCode');
+            localStorage.removeItem('studentName');
+            localStorage.removeItem('classCode');
             alert("로그인 정보가 없습니다.");
             router.replace('/login');
         }

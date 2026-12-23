@@ -39,10 +39,15 @@ export default function LoginPage() {
 
     useEffect(() => {
         const role = localStorage.getItem('userRole');
-        if (role === 'admin' || role === 'teacher') {
+        const storedClassCode = localStorage.getItem('classCode');
+        const storedTeacherId = localStorage.getItem('teacherId');
+        const storedStudentCode = localStorage.getItem('studentCode');
+        const storedStudentName = localStorage.getItem('studentName');
+
+        if ((role === 'admin' || role === 'teacher') && storedTeacherId && storedClassCode) {
             window.location.href = '/shop';
             return;
-        } else if (role === 'student') {
+        } else if (role === 'student' && storedClassCode && storedStudentCode && storedStudentName) {
             window.location.href = '/square';
             return;
         }
