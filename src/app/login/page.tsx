@@ -340,11 +340,17 @@ export default function LoginPage() {
 
     return (
         <div className="min-h-screen flex items-center justify-center bg-black p-4 relative overflow-hidden">
-            {/* Animated GIF Background */}
+            {/* Animated GIF Background (Blurred Backdrop + Contained Foreground) */}
             <img
                 src="/assets/background/login-bg.gif"
                 alt=""
-                className="absolute inset-0 w-full h-full object-cover opacity-90 z-0"
+                aria-hidden="true"
+                className="absolute inset-0 w-full h-full object-cover blur-2xl opacity-45 scale-110 z-0"
+            />
+            <img
+                src="/assets/background/login-bg.gif"
+                alt=""
+                className="absolute inset-0 w-full h-full object-contain opacity-95 z-0"
             />
 
             {/* Subtle Gradient Overlay */}
