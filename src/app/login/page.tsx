@@ -340,16 +340,12 @@ export default function LoginPage() {
 
     return (
         <div className="min-h-screen flex items-center justify-center bg-black p-4 relative overflow-hidden">
-            {/* Video Background */}
-            <video
-                autoPlay
-                loop
-                muted
-                playsInline
+            {/* Animated GIF Background */}
+            <img
+                src="/assets/background/login-bg.gif"
+                alt=""
                 className="absolute inset-0 w-full h-full object-cover opacity-90 z-0"
-            >
-                <source src="/assets/background/login-bg.mp4" type="video/mp4" />
-            </video>
+            />
 
             {/* Subtle Gradient Overlay */}
             <div className="absolute inset-0 bg-gradient-to-br from-indigo-900/10 via-purple-900/10 to-pink-900/10 z-0 mix-blend-multiply"></div>
